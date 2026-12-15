@@ -1,0 +1,12 @@
+[package]
+name = "media-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hardware-agnostic video/audio traits, Annex-B NAL/AU parser, and bounded queues for GameStream"
+
+[dependencies]
+bytes = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

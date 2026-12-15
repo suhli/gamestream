@@ -1,0 +1,585 @@
+//! GameStream Video RTP packetization, `NV_VIDEO_PACKET`, `video_short_frame_header`,
+//! multi-block Reed-Solomon FEC, and optional AES-128-GCM video encryption (`SS_ENC_VIDEO`).
+
+use std::collections::HashMap;
+
+use bytes::{BufMut, BytesMut};
+use media_core::FrameType;
+
+use crate::crypto::{aes_128_gcm_decrypt, aes_128_gcm_encrypt, gcm_stream_iv};
+use crate::fec::ReedSolomonCodec;
+use crate::ProtocolError;
+
+pub const RTP_HEADER_LEN: usize = 12;
+pub const NV_VIDEO_PACKET_LEN: usize = 16;
+pub const SHORT_FRAME_HEADER_LEN: usize = 8;
+pub const VIDEO_GCM_TAG_LEN: usize = 16;
+
+/// `NV_VIDEO_PACKET.flags` bitmasks (`moonlight-common-c/src/Video.h`).
+pub const FLAG_CONTAINS_PIC_DATA: u8 = 0x01;
+pub const FLAG_EOF: u8 = 0x02;
+pub const FLAG_SOF: u8 = 0x04;
+
+/// Maximum data shards per single FEC block (capped so data + parity <= 255 in GF(2^8)).
+pub const MAX_DATA_SHARDS_PER_BLOCK: usize = 128;
+
+/// Standard 12-byte RTP header (big-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpHeader {
+    pub header: u8,
+    pub packet_type: u8,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+}
+
+impl RtpHeader {
+    pub fn write_to(&self, out: &mut BytesMut) {
+        out.put_u8(self.header);
+        out.put_u8(self.packet_type);
+        out.put_u16(self.sequence_number);
+        out.put_u32(self.timestamp);
+        out.put_u32(self.ssrc);
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < RTP_HEADER_LEN {
+            return Err(ProtocolError::MalformedPacket(
+                "RTP header too short".into(),
+            ));
+        }
+        Ok(Self {
+            header: buf[0],
+            packet_type: buf[1],
+            sequence_number: u16::from_be_bytes([buf[2], buf[3]]),
+            timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            ssrc: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        })
+    }
+}
+
+/// 16-byte GameStream `NV_VIDEO_PACKET` header (little-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvVideoPacketHeader {
+    pub stream_packet_index: u32,
+    pub frame_index: u32,
+    pub flags: u8,
+    pub extra_flags: u8,
+    pub multi_fec_flags: u8,
+    pub multi_fec_blocks: u8,
+    pub fec_info: u32,
+}
+
+impl NvVideoPacketHeader {
+    #[inline]
+    pub fn encode_fec_info(data_shards: usize, shard_index: usize, fec_percentage: u8) -> u32 {
+        (((data_shards as u32) & 0x3FF) << 22)
+            | (((shard_index as u32) & 0x3FF) << 12)
+            | ((fec_percentage as u32) << 4)
+    }
+
+    #[inline]
+    pub fn decode_fec_info(fec_info: u32) -> (usize, usize, u8) {
+        let data_shards = ((fec_info >> 22) & 0x3FF) as usize;
+        let shard_index = ((fec_info >> 12) & 0x3FF) as usize;
+        let fec_percentage = ((fec_info >> 4) & 0xFF) as u8;
+        (data_shards, shard_index, fec_percentage)
+    }
+
+    #[inline]
+    pub fn encode_multi_fec_blocks(current_block: u8, last_block: u8) -> u8 {
+        ((current_block & 0x03) << 4) | ((last_block & 0x03) << 6)
+    }
+
+    #[inline]
+    pub fn decode_multi_fec_blocks(val: u8) -> (u8, u8) {
+        ((val >> 4) & 0x03, (val >> 6) & 0x03)
+    }
+
+    pub fn write_to(&self, out: &mut BytesMut) {
+        out.put_u32_le(self.stream_packet_index << 8);
+        out.put_u32_le(self.frame_index);
+        out.put_u8(self.flags);
+        out.put_u8(self.extra_flags);
+        out.put_u8(self.multi_fec_flags);
+        out.put_u8(self.multi_fec_blocks);
+        out.put_u32_le(self.fec_info);
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < NV_VIDEO_PACKET_LEN {
+            return Err(ProtocolError::MalformedPacket(
+                "NV_VIDEO_PACKET too short".into(),
+            ));
+        }
+        Ok(Self {
+            stream_packet_index: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) >> 8,
+            frame_index: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            flags: buf[8],
+            extra_flags: buf[9],
+            multi_fec_flags: buf[10],
+            multi_fec_blocks: buf[11],
+            fec_info: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        })
+    }
+}
+
+/// 8-byte Sunshine `video_short_frame_header_t` prepended at the start of each frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoShortFrameHeader {
+    pub header_type: u8, // 0x01
+    pub frame_type: u8,  // 1 = PFrame, 2 = IDR
+    pub last_payload_len: u16,
+    pub reserved: u16,
+    pub frame_processing_latency_100us: u16,
+}
+
+impl VideoShortFrameHeader {
+    pub fn write_to(&self, out: &mut BytesMut) {
+        out.put_u8(self.header_type);
+        out.put_u8(self.frame_type);
+        out.put_u16_le(self.last_payload_len);
+        out.put_u16_le(self.reserved);
+        out.put_u16_le(self.frame_processing_latency_100us);
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < SHORT_FRAME_HEADER_LEN {
+            return Err(ProtocolError::MalformedPacket(
+                "video_short_frame_header too short".into(),
+            ));
+        }
+        Ok(Self {
+            header_type: buf[0],
+            frame_type: buf[1],
+            last_payload_len: u16::from_le_bytes([buf[2], buf[3]]),
+            reserved: u16::from_le_bytes([buf[4], buf[5]]),
+            frame_processing_latency_100us: u16::from_le_bytes([buf[6], buf[7]]),
+        })
+    }
+}
+
+/// Stateful GameStream video packetizer with FEC codec caching and buffer reuse.
+pub struct VideoPacketizer {
+    packet_size: usize,
+    fec_enabled: bool,
+    fec_percentage: u8,
+    min_required_fec_packets: usize,
+    encryption_key: Option<[u8; 16]>,
+    rtp_seq: u16,
+    stream_packet_index: u32,
+    frame_index: u32,
+    ssrc: u32,
+    fec_cache: HashMap<(usize, usize), ReedSolomonCodec>,
+}
+
+impl VideoPacketizer {
+    pub fn new(
+        packet_size: usize,
+        fec_enabled: bool,
+        fec_percentage: u8,
+        min_required_fec_packets: usize,
+        encryption_key: Option<[u8; 16]>,
+    ) -> Self {
+        Self {
+            packet_size: packet_size.clamp(512, 1392),
+            fec_enabled,
+            fec_percentage: fec_percentage.min(50),
+            min_required_fec_packets: min_required_fec_packets.max(1),
+            encryption_key,
+            rtp_seq: 0,
+            stream_packet_index: 0,
+            frame_index: 0,
+            ssrc: 0,
+            fec_cache: HashMap::new(),
+        }
+    }
+
+    pub fn current_frame_index(&self) -> u32 {
+        self.frame_index
+    }
+
+    /// Packetize one encoded Access Unit into GameStream UDP datagrams (data + RS-FEC parity).
+    ///
+    /// `rtp_timestamp_90khz` is the 90kHz RTP presentation timestamp.
+    /// `host_latency_us` is measured host capture+encode duration (reported in 0.1ms units).
+    pub fn packetize_frame(
+        &mut self,
+        annex_b: &[u8],
+        frame_type: FrameType,
+        rtp_timestamp_90khz: u32,
+        host_latency_us: u32,
+    ) -> Result<Vec<Vec<u8>>, ProtocolError> {
+        self.frame_index = self.frame_index.wrapping_add(1);
+        let frame_idx = self.frame_index;
+
+        // If SS_ENC_VIDEO is enabled, encrypt the frame payload using AES-128-GCM
+        // (IV = frame_index_le || 0*6 || 'H' || 'V') and append the 16-byte tag.
+        let frame_body: Vec<u8> = if let Some(key) = &self.encryption_key {
+            let iv = gcm_stream_iv(frame_idx, b'H', b'V');
+            let (mut ct, tag) = aes_128_gcm_encrypt(key, &iv, annex_b)?;
+            ct.extend_from_slice(&tag);
+            ct
+        } else {
+            annex_b.to_vec()
+        };
+
+        // Total payload carried across data shards = 8B short frame header + frame_body.
+        let total_payload_len = SHORT_FRAME_HEADER_LEN + frame_body.len();
+        let total_data_shards = total_payload_len.div_ceil(self.packet_size).max(1);
+        let last_payload_len = total_payload_len - (total_data_shards - 1) * self.packet_size;
+
+        let short_hdr = VideoShortFrameHeader {
+            header_type: 0x01,
+            frame_type: match frame_type {
+                FrameType::PFrame => 1,
+                FrameType::Idr => 2,
+            },
+            last_payload_len: last_payload_len as u16,
+            reserved: 0,
+            frame_processing_latency_100us: ((host_latency_us / 100).min(u16::MAX as u32)) as u16,
+        };
+
+        // Assemble contiguous stream = short_hdr || frame_body
+        let mut combined = BytesMut::with_capacity(total_payload_len);
+        short_hdr.write_to(&mut combined);
+        combined.put_slice(&frame_body);
+
+        // Split into 1..=4 FEC blocks (matching Sunshine multiFecBlocks 2-bit block index)
+        let block_count = total_data_shards.div_ceil(MAX_DATA_SHARDS_PER_BLOCK).min(4);
+        let shards_per_block = total_data_shards.div_ceil(block_count);
+        let last_block_idx = (block_count - 1) as u8;
+
+        let mut packets = Vec::with_capacity(total_data_shards + block_count * 4);
+        let mut global_data_idx = 0usize;
+
+        for block_idx in 0..block_count {
+            let block_data_shards = shards_per_block.min(total_data_shards - global_data_idx);
+            if block_data_shards == 0 {
+                break;
+            }
+
+            let parity_shards = if self.fec_enabled && self.fec_percentage > 0 {
+                let pct = (block_data_shards * self.fec_percentage as usize).div_ceil(100);
+                pct.max(self.min_required_fec_packets)
+                    .min(255 - block_data_shards)
+            } else {
+                0
+            };
+
+            let fec_pct_field = if parity_shards > 0 {
+                self.fec_percentage
+            } else {
+                0
+            };
+            let multi_fec_blocks =
+                NvVideoPacketHeader::encode_multi_fec_blocks(block_idx as u8, last_block_idx);
+
+            // Build fixed-size shard buffers (NV_VIDEO_PACKET + packet_size bytes) so FEC covers
+            // both the NV header and video payload (exact Sunshine / moonlight-common-c convention).
+            let shard_wire_len = NV_VIDEO_PACKET_LEN + self.packet_size;
+            let mut data_wire_shards: Vec<Vec<u8>> = Vec::with_capacity(block_data_shards);
+
+            for local_idx in 0..block_data_shards {
+                let is_first = global_data_idx == 0;
+                let is_last = global_data_idx + 1 == total_data_shards;
+                let mut flags = FLAG_CONTAINS_PIC_DATA;
+                if is_first {
+                    flags |= FLAG_SOF;
+                }
+                if is_last {
+                    flags |= FLAG_EOF;
+                }
+
+                let nv_hdr = NvVideoPacketHeader {
+                    stream_packet_index: self.stream_packet_index,
+                    frame_index: frame_idx,
+                    flags,
+                    extra_flags: 0,
+                    multi_fec_flags: 0x10,
+                    multi_fec_blocks,
+                    fec_info: NvVideoPacketHeader::encode_fec_info(
+                        block_data_shards,
+                        local_idx,
+                        fec_pct_field,
+                    ),
+                };
+
+                let slice_start = global_data_idx * self.packet_size;
+                let slice_end = (slice_start + self.packet_size).min(combined.len());
+                let payload_slice = &combined[slice_start..slice_end];
+
+                // Build NV_VIDEO_PACKET + padded payload for FEC calculation
+                let mut shard_buf = BytesMut::with_capacity(shard_wire_len);
+                nv_hdr.write_to(&mut shard_buf);
+                shard_buf.put_slice(payload_slice);
+                if payload_slice.len() < self.packet_size {
+                    shard_buf.put_bytes(0, self.packet_size - payload_slice.len());
+                }
+                let shard_vec = shard_buf.to_vec();
+
+                // Full UDP datagram = RTP_HEADER (12B) + NV_VIDEO_PACKET (16B) + payload
+                let mut pkt = BytesMut::with_capacity(RTP_HEADER_LEN + shard_wire_len);
+                let rtp = RtpHeader {
+                    header: 0x80,
+                    packet_type: 0x00,
+                    sequence_number: self.rtp_seq,
+                    timestamp: rtp_timestamp_90khz,
+                    ssrc: self.ssrc,
+                };
+                rtp.write_to(&mut pkt);
+                pkt.put_slice(&shard_vec);
+                packets.push(pkt.to_vec());
+
+                data_wire_shards.push(shard_vec);
+                self.rtp_seq = self.rtp_seq.wrapping_add(1);
+                self.stream_packet_index = self.stream_packet_index.wrapping_add(1);
+                global_data_idx += 1;
+            }
+
+            if parity_shards > 0 {
+                let codec = self
+                    .fec_cache
+                    .entry((block_data_shards, parity_shards))
+                    .or_insert_with(|| {
+                        ReedSolomonCodec::new(block_data_shards, parity_shards)
+                            .expect("valid FEC shard counts")
+                    });
+
+                let refs: Vec<&[u8]> = data_wire_shards.iter().map(|s| s.as_slice()).collect();
+                let mut parity_bufs = vec![Vec::new(); parity_shards];
+                codec.encode(&refs, &mut parity_bufs)?;
+
+                for (p_idx, p_payload) in parity_bufs.into_iter().enumerate() {
+                    let shard_idx = block_data_shards + p_idx;
+                    let nv_hdr = NvVideoPacketHeader {
+                        stream_packet_index: self.stream_packet_index,
+                        frame_index: frame_idx,
+                        flags: 0,
+                        extra_flags: 0,
+                        multi_fec_flags: 0x10,
+                        multi_fec_blocks,
+                        fec_info: NvVideoPacketHeader::encode_fec_info(
+                            block_data_shards,
+                            shard_idx,
+                            fec_pct_field,
+                        ),
+                    };
+
+                    // Parity datagram carries RTP header + parity NV header + RS parity bytes
+                    let mut pkt = BytesMut::with_capacity(
+                        RTP_HEADER_LEN + NV_VIDEO_PACKET_LEN + p_payload.len(),
+                    );
+                    let rtp = RtpHeader {
+                        header: 0x80,
+                        packet_type: 0x00,
+                        sequence_number: self.rtp_seq,
+                        timestamp: rtp_timestamp_90khz,
+                        ssrc: self.ssrc,
+                    };
+                    rtp.write_to(&mut pkt);
+                    nv_hdr.write_to(&mut pkt);
+                    pkt.put_slice(&p_payload);
+                    packets.push(pkt.to_vec());
+
+                    self.rtp_seq = self.rtp_seq.wrapping_add(1);
+                    self.stream_packet_index = self.stream_packet_index.wrapping_add(1);
+                }
+            }
+        }
+
+        Ok(packets)
+    }
+}
+
+/// Reconstructed video frame returned by [`reconstruct_video_frame`] (for tests & verification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconstructedVideoFrame {
+    pub frame_index: u32,
+    pub frame_type: FrameType,
+    pub rtp_timestamp: u32,
+    pub annex_b: Vec<u8>,
+}
+
+/// Depacketize & RS-FEC-recover a single video frame from received UDP datagrams (with loss).
+pub fn reconstruct_video_frame(
+    received_packets: &[Vec<u8>],
+    encryption_key: Option<&[u8; 16]>,
+) -> Result<ReconstructedVideoFrame, ProtocolError> {
+    if received_packets.is_empty() {
+        return Err(ProtocolError::MalformedPacket("no video packets".into()));
+    }
+
+    // Group shards by FEC block index
+    struct BlockAcc {
+        data_shards: usize,
+        fec_percentage: u8,
+        shards: HashMap<usize, Vec<u8>>,
+    }
+
+    let mut frame_index = 0u32;
+    let mut rtp_timestamp = 0u32;
+    let mut last_block = 0u8;
+    let mut blocks: HashMap<u8, BlockAcc> = HashMap::new();
+
+    for pkt in received_packets {
+        let rtp = RtpHeader::parse(pkt)?;
+        let nv = NvVideoPacketHeader::parse(&pkt[RTP_HEADER_LEN..])?;
+        frame_index = nv.frame_index;
+        rtp_timestamp = rtp.timestamp;
+
+        let (data_shards, shard_idx, fec_pct) = NvVideoPacketHeader::decode_fec_info(nv.fec_info);
+        let (cur_blk, last_blk) = NvVideoPacketHeader::decode_multi_fec_blocks(nv.multi_fec_blocks);
+        last_block = last_blk;
+
+        let acc = blocks.entry(cur_blk).or_insert_with(|| BlockAcc {
+            data_shards,
+            fec_percentage: fec_pct,
+            shards: HashMap::new(),
+        });
+
+        let shard_bytes = if shard_idx < data_shards {
+            // Data packet shard starts at NV_VIDEO_PACKET
+            pkt[RTP_HEADER_LEN..].to_vec()
+        } else {
+            // Parity packet carries its RS parity payload right after its NV_VIDEO_PACKET
+            pkt[RTP_HEADER_LEN + NV_VIDEO_PACKET_LEN..].to_vec()
+        };
+        acc.shards.insert(shard_idx, shard_bytes);
+    }
+
+    let mut assembled_payload = Vec::new();
+    let mut short_hdr: Option<VideoShortFrameHeader> = None;
+
+    for blk_idx in 0..=last_block {
+        let acc = blocks
+            .remove(&blk_idx)
+            .ok_or_else(|| ProtocolError::Fec(format!("missing FEC block {blk_idx}")))?;
+
+        let max_shard_idx = acc.shards.keys().copied().max().unwrap_or(0);
+        let mut parity_shards = if acc.fec_percentage > 0 {
+            let est = (acc.data_shards * acc.fec_percentage as usize).div_ceil(100);
+            est.max(max_shard_idx + 1 - acc.data_shards.min(max_shard_idx + 1))
+        } else {
+            0
+        };
+        if max_shard_idx >= acc.data_shards {
+            parity_shards = parity_shards.max(max_shard_idx + 1 - acc.data_shards);
+        }
+
+        let mut shard_slots: Vec<Option<Vec<u8>>> = vec![None; acc.data_shards + parity_shards];
+        for (idx, data) in acc.shards {
+            if idx < shard_slots.len() {
+                shard_slots[idx] = Some(data);
+            }
+        }
+
+        if parity_shards > 0 {
+            let rs = ReedSolomonCodec::new(acc.data_shards, parity_shards)?;
+            rs.reconstruct(&mut shard_slots)?;
+        }
+
+        for (i, slot) in shard_slots.iter().enumerate().take(acc.data_shards) {
+            let shard = slot
+                .as_ref()
+                .ok_or_else(|| ProtocolError::Fec(format!("unrecovered shard {i}")))?;
+            let payload = &shard[NV_VIDEO_PACKET_LEN..];
+            if blk_idx == 0 && i == 0 {
+                short_hdr = Some(VideoShortFrameHeader::parse(payload)?);
+                assembled_payload.extend_from_slice(&payload[SHORT_FRAME_HEADER_LEN..]);
+            } else {
+                assembled_payload.extend_from_slice(payload);
+            }
+        }
+    }
+
+    let hdr =
+        short_hdr.ok_or_else(|| ProtocolError::MalformedPacket("missing SOF header".into()))?;
+    // Trim trailing FEC zero padding from the last shard using `last_payload_len`
+    let shard_payload_len = {
+        let first_pkt = &received_packets[0];
+        let nv = NvVideoPacketHeader::parse(&first_pkt[RTP_HEADER_LEN..])?;
+        let (ds, si, _) = NvVideoPacketHeader::decode_fec_info(nv.fec_info);
+        if si < ds {
+            first_pkt.len() - RTP_HEADER_LEN - NV_VIDEO_PACKET_LEN
+        } else {
+            first_pkt.len() - RTP_HEADER_LEN - NV_VIDEO_PACKET_LEN * 2
+        }
+    };
+    let trailing_pad = shard_payload_len.saturating_sub(hdr.last_payload_len as usize);
+    if trailing_pad > 0 && assembled_payload.len() >= trailing_pad {
+        assembled_payload.truncate(assembled_payload.len() - trailing_pad);
+    }
+
+    let annex_b = if let Some(key) = encryption_key {
+        if assembled_payload.len() < VIDEO_GCM_TAG_LEN {
+            return Err(ProtocolError::Crypto(
+                "encrypted video frame too short".into(),
+            ));
+        }
+        let split = assembled_payload.len() - VIDEO_GCM_TAG_LEN;
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&assembled_payload[split..]);
+        let iv = gcm_stream_iv(frame_index, b'H', b'V');
+        aes_128_gcm_decrypt(key, &iv, &assembled_payload[..split], &tag)?
+    } else {
+        assembled_payload
+    };
+
+    Ok(ReconstructedVideoFrame {
+        frame_index,
+        frame_type: if hdr.frame_type == 2 {
+            FrameType::Idr
+        } else {
+            FrameType::PFrame
+        },
+        rtp_timestamp,
+        annex_b,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_packetize_fec_loss_recovery_and_encryption() {
+        let key = [0x5Au8; 16];
+        let mut packetizer = VideoPacketizer::new(1024, true, 20, 2, Some(key));
+
+        // 8.5 KiB simulated IDR frame
+        let frame_data: Vec<u8> = (0..8700).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        let packets = packetizer
+            .packetize_frame(&frame_data, FrameType::Idr, 90_000, 1_500)
+            .unwrap();
+        assert!(packets.len() >= 11); // 9 data + >=2 parity
+
+        // Simulate losing 2 data packets (packet 0 with SOF header + packet 4)
+        let mut received: Vec<Vec<u8>> = packets
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 0 && *i != 4)
+            .map(|(_, p)| p)
+            .collect();
+
+        let rec = reconstruct_video_frame(&received, Some(&key)).unwrap();
+        assert_eq!(rec.frame_index, 1);
+        assert_eq!(rec.frame_type, FrameType::Idr);
+        assert_eq!(rec.rtp_timestamp, 90_000);
+        assert_eq!(rec.annex_b, frame_data);
+
+        // Wrong decryption key must fail GCM auth
+        let bad_key = [0x01u8; 16];
+        assert!(reconstruct_video_frame(&received, Some(&bad_key)).is_err());
+
+        // Plaintext mode check
+        received.clear();
+        let mut plain_pkt = VideoPacketizer::new(1024, true, 20, 2, None);
+        let pkts2 = plain_pkt
+            .packetize_frame(&frame_data[..2500], FrameType::PFrame, 91_500, 500)
+            .unwrap();
+        let rec2 = reconstruct_video_frame(&pkts2[1..], None).unwrap();
+        assert_eq!(rec2.frame_type, FrameType::PFrame);
+        assert_eq!(rec2.annex_b, &frame_data[..2500]);
+    }
+}

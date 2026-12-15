@@ -1,0 +1,56 @@
+# Example configuration for streamd (GameStream server for PicoKVM / desktop testing)
+
+hostname = "PicoKVM-GameStream"
+bind_addr = "0.0.0.0"
+# advertise_ip = "192.168.1.50"   # Optional: auto-detected if omitted
+mac_address = "02:00:00:11:06:01"
+
+http_port = 47989
+https_port = 47984
+rtsp_port = 48010
+video_port = 47998
+control_port = 47999
+audio_port = 48000
+# management_port = 47991         # Reserved lightweight JSON management API (disabled by default)
+
+mdns_enabled = true
+data_dir = "./data"
+pairing_timeout_secs = 60
+session_timeout_secs = 15
+
+[video]
+# "test-synthetic", "test-file", or "rv1106" (future hardware)
+source = "test-synthetic"
+encoder = "passthrough"
+# file_path = "tests/fixtures/sample_720p60.h264"
+codec = "h264"
+enable_h265 = false
+width = 1280
+height = 720
+fps = 60
+bitrate_kbps = 10000
+fec_percentage = 20
+max_queue_frames = 3
+
+[audio]
+enabled = true
+# "test-silence", "test-sine", "unavailable", or "rv1106"
+source = "test-silence"
+fec_enabled = true
+max_queue_packets = 8
+
+[input]
+# "log", "noop", or "usb-gadget" (future hardware)
+sink = "log"
+nintendo_button_layout = true
+
+[observability]
+log_level = "info"
+# High-frequency statistics logging is disabled by default (0)
+stats_log_interval_secs = 0
+
+[test_faults]
+loss_rate = 0.0
+base_delay_ms = 0
+jitter_ms = 0
+seed = 42

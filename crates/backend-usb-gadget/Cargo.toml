@@ -1,0 +1,16 @@
+[package]
+name = "backend-usb-gadget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Feature-gated Linux USB Gadget / Switch & NS2 Pro controller InputSink boundary"
+
+[features]
+default = []
+# Enable on Linux targets with configfs USB HID / Raw Gadget kernel support
+linux-gadget = []
+
+[dependencies]
+input-core = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }

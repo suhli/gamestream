@@ -1,0 +1,31 @@
+#!/bin/sh
+# Buildroot SysVinit / BusyBox init script for streamd (no systemd required)
+# Install to: /etc/init.d/S99streamd
+
+DAEMON="/usr/bin/streamd"
+CONFIG="/etc/streamd.toml"
+PIDFILE="/var/run/streamd.pid"
+
+case "$1" in
+  start)
+    echo -n "Starting streamd: "
+    start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG"
+    echo "OK"
+    ;;
+  stop)
+    echo -n "Stopping streamd: "
+    start-stop-daemon -K -p "$PIDFILE"
+    rm -f "$PIDFILE"
+    echo "OK"
+    ;;
+  restart|reload)
+    "$0" stop
+    sleep 1
+    "$0" start
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
+exit 0

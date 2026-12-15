@@ -1,0 +1,14 @@
+# ARMv7 32-bit Linux cross-compilation linker configuration for Luckfox PicoKVM (RV1106G3)
+#
+# Target choices:
+# 1. armv7-unknown-linux-musleabihf — fully static binary, zero glibc/uClibc runtime dependency
+#    (recommended for Buildroot systems until linking against dynamic Rockchip librockit.so)
+# 2. armv7-unknown-linux-gnueabihf  — dynamic glibc/eabihf target (or replace linker with
+#    arm-rockchip830-linux-uclibcgnueabihf-gcc when linking Luckfox Buildroot SDK C libraries)
+
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "arm-linux-gnueabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]

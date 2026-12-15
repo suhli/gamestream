@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gamestream-protocol",
+    "crates/media-core",
+    "crates/input-core",
+    "crates/gamestream-server",
+    "crates/backend-test",
+    "crates/backend-rv1106",
+    "crates/backend-usb-gadget",
+    "crates/streamd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+authors = ["GameStream Embedded Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+gamestream-protocol = { path = "crates/gamestream-protocol" }
+media-core = { path = "crates/media-core" }
+input-core = { path = "crates/input-core" }
+gamestream-server = { path = "crates/gamestream-server" }
+backend-test = { path = "crates/backend-test" }
+backend-rv1106 = { path = "crates/backend-rv1106" }
+backend-usb-gadget = { path = "crates/backend-usb-gadget" }
+
+# Async runtime & networking
+tokio = { version = "1.44", features = ["rt-multi-thread", "rt", "net", "time", "sync", "macros", "io-util", "io-std", "signal"] }
+bytes = "1.11"
+socket2 = "0.5"
+httparse = "1.10"
+
+# TLS & Cryptography (no OpenSSL dependency; ARMv7 cross-compile friendly)
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1.11"
+ring = "0.17"
+x509-parser = "0.16"
+pem = "3.0"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+sha2 = "0.10"
+sha1 = "0.10"
+rand = "0.8"
+hex = "0.4"
+crc32fast = "1.5"
+uuid = { version = "1.16", features = ["v4"] }
+
+# Serialization, CLI, logging, errors
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2.0"
+anyhow = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

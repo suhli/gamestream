@@ -1,0 +1,14 @@
+[package]
+name = "backend-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform test backends for video (H.264/H.265), audio, gamepad sinks, and fault injection"
+
+[dependencies]
+bytes = { workspace = true }
+input-core = { workspace = true }
+media-core = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "backend-rv1106"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Feature-gated Rockchip RV1106 RKMPI hardware backend interface boundary (awaiting hardware/SDK)"
+
+[features]
+default = []
+# Enable only when building against the official Luckfox/Rockchip RV1106 Buildroot SDK headers & librockit.so
+rkmpi-ffi = []
+
+[dependencies]
+media-core = { workspace = true }
+serde = { workspace = true }
+tracing = { workspace = true }
