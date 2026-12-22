@@ -83,3 +83,44 @@ CROSS_CC="$HOME/cache/toolchains/armv7-eabihf--musl--stable-2024.05-1/bin/arm-li
 ```
 
 输出 `dist/gamestream-picokvm-armv7.tar.gz`，内含 `streamd`、`stream-capture`、`streamd.toml`、`probe.sh`、`takeover.sh`、`start.sh`、`stop.sh`、`restore.sh`、`README.md`、`SHA256SUMS`。脚本严格校验 `LUCKFOX_SDK_PATH`、静态 musl 链接及 uClibc RKMPI 依赖，缺 SDK 时直接报错退出，不会产出伪完整包。
+
+## 五、macOS 容器化构建（Docker Desktop / OrbStack / Colima）
+
+Luckfox uClibc 工具链与 Bootlin ARMv7 musl 工具链均为 Linux `x86_64` 二进制，在 macOS（含 Apple Silicon）上需通过 `--platform linux/amd64` 容器运行构建，并将 SDK、工具链与 Cargo 缓存挂载至仓库外部目录：
+
+```bash
+mkdir -p "$HOME/cache/gamestream-build"/{luckfox-pico,toolchains,cargo-target,cargo-home,rustup-home}
+
+docker run --rm -it --platform linux/amd64 \
+  -v "$(pwd):/work" \
+  -v "$HOME/cache/gamestream-build:/cache" \
+  -w /work \
+  ubuntu:22.04 bash -lc '
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y --no-install-recommends \
+      curl git ca-certificates build-essential binutils file tar xz-utils python3
+
+    export CARGO_HOME=/cache/cargo-home
+    export RUSTUP_HOME=/cache/rustup-home
+    export CARGO_TARGET_DIR=/cache/cargo-target
+    export PATH="$CARGO_HOME/bin:$PATH"
+
+    if ! command -v rustup >/dev/null 2>&1; then
+      curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+    fi
+    rustup target add armv7-unknown-linux-musleabihf
+
+    MUSL_DIR="/cache/toolchains/armv7-eabihf--musl--stable-2024.05-1"
+    if [ ! -x "${MUSL_DIR}/bin/arm-linux-gcc" ]; then
+      curl -sSL "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-2024.05-1.tar.xz" \
+        | tar -xJ -C /cache/toolchains
+    fi
+
+    export LUCKFOX_SDK_PATH=/cache/luckfox-pico
+    bash scripts/prepare-luckfox-sdk.sh
+    CROSS_CC="${MUSL_DIR}/bin/arm-linux-gcc" bash scripts/build-package.sh
+  '
+```
+
+构建完成后会在宿主机仓库目录生成 `dist/gamestream-picokvm-armv7.tar.gz`，随后即可在 macOS 终端直接运行 `scripts/deploy.sh` / `scripts/probe-board.sh` 等脚本连接 PicoKVM。详细实机测试流程见 [docs/manual-testing-guide.md](manual-testing-guide.md)（Agent 自动初始化规则见仓库根目录 [AGENTS.md](../AGENTS.md)）。

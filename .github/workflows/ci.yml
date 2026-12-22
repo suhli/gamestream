@@ -6,11 +6,13 @@ on:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "AGENTS.md"
       - "LICENSE*"
   pull_request:
     paths-ignore:
       - "docs/**"
       - "README.md"
+      - "AGENTS.md"
       - "LICENSE*"
   workflow_dispatch:
 
