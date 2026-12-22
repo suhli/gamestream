@@ -23,7 +23,7 @@ authors = ["GameStream Embedded Contributors"]
 gamestream-protocol = { path = "crates/gamestream-protocol" }
 media-core = { path = "crates/media-core" }
 input-core = { path = "crates/input-core" }
-gamestream-server = { path = "crates/gamestream-server" }
+gamestream-server = { path = "crates/gamestream-server", default-features = false }
 backend-test = { path = "crates/backend-test" }
 backend-rv1106 = { path = "crates/backend-rv1106" }
 backend-usb-gadget = { path = "crates/backend-usb-gadget" }
@@ -31,13 +31,12 @@ backend-usb-gadget = { path = "crates/backend-usb-gadget" }
 # Async runtime & networking
 tokio = { version = "1.44", features = ["rt-multi-thread", "rt", "net", "time", "sync", "macros", "io-util", "io-std", "signal"] }
 bytes = "1.11"
-socket2 = "0.5"
+socket2 = { version = "0.5", features = ["all"] }
 httparse = "1.10"
 
 # TLS & Cryptography (no OpenSSL dependency; ARMv7 cross-compile friendly)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls-pemfile = "2.2"
 rustls-pki-types = "1.11"
 ring = "0.17"
 x509-parser = "0.16"
@@ -46,10 +45,8 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
 aes-gcm = "0.10"
 sha2 = "0.10"
-sha1 = "0.10"
 rand = "0.8"
 hex = "0.4"
-crc32fast = "1.5"
 uuid = { version = "1.16", features = ["v4"] }
 
 # Serialization, CLI, logging, errors

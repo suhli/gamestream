@@ -1,14 +1,18 @@
-# ARMv7 32-bit Linux cross-compilation linker configuration for Luckfox PicoKVM (RV1106G3)
+# ARMv7 32-bit Linux cross-compilation configuration for Luckfox PicoKVM (RV1106G3).
 #
-# Target choices:
-# 1. armv7-unknown-linux-musleabihf — fully static binary, zero glibc/uClibc runtime dependency
-#    (recommended for Buildroot systems until linking against dynamic Rockchip librockit.so)
-# 2. armv7-unknown-linux-gnueabihf  — dynamic glibc/eabihf target (or replace linker with
-#    arm-rockchip830-linux-uclibcgnueabihf-gcc when linking Luckfox Buildroot SDK C libraries)
+# Target choices for Rust `streamd`:
+# 1. armv7-unknown-linux-musleabihf — fully static musl binary (PRIMARY for PicoKVM Buildroot).
+#    Uses `arm-linux-musleabihf-gcc` (or override via CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_LINKER
+#    / CC_armv7_unknown_linux_musleabihf) and never links against glibc or uClibc runtime libraries.
+# 2. armv7-unknown-linux-gnueabihf  — dynamic glibc/eabihf target for standard ARMv7 Debian/Ubuntu CI.
+#
+# Note: The native C capture process (`native/rv1106-capture`, built as `stream-capture`) is
+# compiled separately with the Luckfox uClibc toolchain (`arm-rockchip830-linux-uclibcgnueabihf-gcc`)
+# and linked against vendor RKMPI `librockit.so` / `librockchip_mpp.so` / `librga.so`.
 
 [target.armv7-unknown-linux-gnueabihf]
 linker = "arm-linux-gnueabihf-gcc"
 
 [target.armv7-unknown-linux-musleabihf]
-linker = "arm-linux-gnueabihf-gcc"
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-static"]
+linker = "arm-linux-musleabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]

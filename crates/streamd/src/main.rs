@@ -1,17 +1,17 @@
 //! `streamd` — Lightweight embedded GameStream streaming daemon.
 //!
-//! Supports TOML configuration, CLI overrides, interactive PIN entry via stdin,
-//! optional management HTTP API, and graceful shutdown.
+//! Supports TOML configuration, CLI overrides, interactive PIN/control commands via stdin,
+//! optional management HTTP API, single-core Cortex-A7 Tokio runtime tuning, and graceful shutdown.
 
+use std::io::BufRead;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use gamestream_server::{start_server, ServerConfig, TestBackendFactory};
+use gamestream_server::{start_server, ServerConfig, StreamBackendFactory};
 use media_core::VideoCodec;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -58,6 +58,14 @@ struct Cli {
     #[arg(long)]
     data_dir: Option<PathBuf>,
 
+    /// Override video source (`rv1106`, `test-file`, or `test-synthetic`).
+    #[arg(long)]
+    video_source: Option<String>,
+
+    /// Override path to the native RV1106 `stream-capture` binary.
+    #[arg(long)]
+    capture_binary: Option<PathBuf>,
+
     /// Pre-encoded Annex-B `.h264` or `.h265` file to loop (switches source to `test-file`).
     #[arg(long)]
     video_file: Option<PathBuf>,
@@ -87,8 +95,7 @@ struct Cli {
     stats_interval_secs: Option<u64>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
 
     if cli.print_default_config {
@@ -99,6 +106,30 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Tune Tokio runtime for single-core ARMv7 Cortex-A7 (256MB DDR3L) vs multi-core hosts:
+    // on 1-CPU targets, current_thread avoids work-stealing thread overhead and cuts RSS.
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let runtime = if cpus <= 1 {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()
+            .context("building single-core Tokio current_thread runtime")?
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(cpus.min(4))
+            .max_blocking_threads(8)
+            .enable_all()
+            .build()
+            .context("building multi-thread Tokio runtime")?
+    };
+
+    runtime.block_on(async_main(cli, cpus))
+}
+
+async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     let mut cfg = match &cli.config {
         Some(path) => ServerConfig::from_toml_file(path)
             .map_err(|e| anyhow!(e))
@@ -127,6 +158,22 @@ async fn main() -> Result<()> {
     if let Some(d) = cli.data_dir {
         cfg.data_dir = d;
     }
+    if let Some(src) = cli.video_source {
+        cfg.video.source = src;
+    }
+    if let Some(bin) = cli.capture_binary {
+        #[cfg(feature = "backend-rv1106")]
+        {
+            cfg.rv1106.capture_binary = bin.to_string_lossy().into_owned();
+        }
+        #[cfg(not(feature = "backend-rv1106"))]
+        {
+            let _ = bin;
+            return Err(anyhow!(
+                "--capture-binary requires building streamd with the `backend-rv1106` feature"
+            ));
+        }
+    }
     if let Some(file) = cli.video_file {
         cfg.video.source = "test-file".to_string();
         cfg.video.file_path = Some(file);
@@ -139,6 +186,10 @@ async fn main() -> Result<()> {
             "h265" | "hevc" => {
                 cfg.video.codec = VideoCodec::H265;
                 cfg.video.enable_h265 = true;
+                #[cfg(feature = "backend-rv1106")]
+                {
+                    cfg.rv1106.enable_h265 = true;
+                }
             }
             other => return Err(anyhow!("unsupported codec `{other}` (use h264 or h265)")),
         }
@@ -161,25 +212,72 @@ async fn main() -> Result<()> {
 
     init_logging(&cfg.observability.log_level);
 
-    // Explicitly warn if hardware backends are selected before hardware SDK bring-up
-    if cfg.video.source == "rv1106" || cfg.input.sink == "usb-gadget" {
-        warn!("RV1106 / USB Gadget hardware backends are boundary stubs awaiting physical PicoKVM SDK bring-up");
+    info!(
+        cpus,
+        runtime = if cpus <= 1 {
+            "current_thread"
+        } else {
+            "multi_thread"
+        },
+        video_source = %cfg.video.source,
+        audio_source = %cfg.audio.source,
+        input_sink = %cfg.input.sink,
+        "starting streamd"
+    );
+
+    if cfg.video.source == "rv1106" {
+        #[cfg(feature = "backend-rv1106")]
+        info!(
+            capture_binary = %cfg.rv1106.capture_binary,
+            video_device = %cfg.rv1106.video_device,
+            subdev_device = %cfg.rv1106.subdev_device,
+            capture_buffers = cfg.rv1106.capture_buffers,
+            encoder_buffers = cfg.rv1106.encoder_buffers,
+            gop = cfg.rv1106.gop,
+            low_latency = cfg.rv1106.low_latency,
+            allow_hw_scale = cfg.rv1106.allow_hw_scale,
+            "RV1106 dual-process hardware backend selected"
+        );
+    }
+    if cfg.input.sink == "usb-gadget" {
+        warn!("USB Gadget hardware input sink is reserved for a later stage; falling back to log sink is not automatic unless configured");
     }
 
-    let factory = Arc::new(TestBackendFactory::default());
+    // Register SIGTERM handler before start_server() (which may take ~1s on first-run RSA keygen)
+    // so early SIGTERM shuts down cleanly instead of terminating with the default signal action.
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+
+    let factory = Arc::new(StreamBackendFactory::default());
     let handle = start_server(cfg, factory).await.map_err(|e| anyhow!(e))?;
 
     info!(
-        "Interactive commands on stdin: `pin <4-digits>`, `status`, `clients`, `unpair <uid>`, `cancel`, `metrics`, `quit`"
+        "Interactive commands on stdin: `pin <4-digits>`, `status`, `clients`, `unpair <uid>`, `cancel`, `idr`, `bitrate <kbps>`, `metrics`, `quit`"
     );
 
-    // Spawn interactive stdin command loop alongside Ctrl-C shutdown
+    // M2: Read stdin on a detached OS thread (NOT Tokio's blocking pool) so an open idle stdin
+    // pipe or foreground terminal never blocks Tokio runtime shutdown when SIGTERM/SIGINT arrives.
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("streamd-stdin".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if stdin_tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
     let state = handle.state.clone();
     let (quit_tx, mut quit_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let stdin = tokio::io::stdin();
-        let mut lines = BufReader::new(stdin).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(line) = stdin_rx.recv().await {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -234,6 +332,25 @@ async fn main() -> Result<()> {
                     state.stop_active_pipeline().await;
                     info!(existed, "session terminated by operator");
                 }
+                Some("idr") => {
+                    let queued = state.request_video_idr().await;
+                    info!(queued, "IDR request dispatched");
+                }
+                Some("bitrate") => {
+                    if let Some(Ok(br)) = parts.next().map(|s| s.parse::<u32>()) {
+                        if (100..=200_000).contains(&br) {
+                            let queued = state.set_video_bitrate_kbps(br).await;
+                            info!(bitrate_kbps = br, queued, "bitrate update dispatched");
+                        } else {
+                            warn!(
+                                bitrate_kbps = br,
+                                "invalid bitrate (expected 100..=200000 kbps)"
+                            );
+                        }
+                    } else {
+                        warn!("usage: bitrate <100..=200000>");
+                    }
+                }
                 Some("metrics") => {
                     let snap = state.metrics.snapshot();
                     println!(
@@ -246,25 +363,99 @@ async fn main() -> Result<()> {
                     break;
                 }
                 Some(other) => {
-                    warn!(cmd = other, "unknown command (try: pin, status, clients, unpair, cancel, metrics, quit)");
+                    warn!(cmd = other, "unknown command (try: pin, status, clients, unpair, cancel, idr, bitrate, metrics, quit)");
                 }
                 None => {}
             }
         }
     });
 
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            info!("received Ctrl-C, shutting down gracefully...");
-        }
-        _ = &mut quit_rx => {
-            info!("received quit command, shutting down gracefully...");
-        }
-    }
+    #[cfg(unix)]
+    wait_for_shutdown_signal(&mut quit_rx, sigterm).await;
+    #[cfg(not(unix))]
+    wait_for_shutdown_signal(&mut quit_rx).await;
 
     handle.shutdown().await;
     info!("streamd stopped cleanly");
     Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for_shutdown_signal(
+    quit_rx: &mut tokio::sync::oneshot::Receiver<()>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+) {
+    // Wait for explicit `Ok(())` from stdin `quit`/`exit`. If stdin is `/dev/null` or closes
+    // (daemon background mode), the oneshot sender is dropped (`Err(_)`), which MUST NOT shut
+    // down streamd — keep running until SIGINT / SIGTERM.
+    let mut stdin_active = true;
+
+    if let Some(mut sigterm) = sigterm {
+        loop {
+            if stdin_active {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("received SIGINT, shutting down gracefully...");
+                        return;
+                    }
+                    _ = sigterm.recv() => {
+                        info!("received SIGTERM, shutting down gracefully...");
+                        return;
+                    }
+                    res = &mut *quit_rx => {
+                        if res.is_ok() {
+                            info!("received quit command, shutting down gracefully...");
+                            return;
+                        }
+                        stdin_active = false;
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("received SIGINT, shutting down gracefully...");
+                        return;
+                    }
+                    _ = sigterm.recv() => {
+                        info!("received SIGTERM, shutting down gracefully...");
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    wait_for_ctrl_c_or_quit(quit_rx).await;
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal(quit_rx: &mut tokio::sync::oneshot::Receiver<()>) {
+    wait_for_ctrl_c_or_quit(quit_rx).await;
+}
+
+async fn wait_for_ctrl_c_or_quit(quit_rx: &mut tokio::sync::oneshot::Receiver<()>) {
+    let mut stdin_active = true;
+    loop {
+        if stdin_active {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("received Ctrl-C, shutting down gracefully...");
+                    return;
+                }
+                res = &mut *quit_rx => {
+                    if res.is_ok() {
+                        info!("received quit command, shutting down gracefully...");
+                        return;
+                    }
+                    stdin_active = false;
+                }
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+            info!("received Ctrl-C, shutting down gracefully...");
+            return;
+        }
+    }
 }
 
 fn init_logging(level: &str) {

@@ -4,13 +4,16 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  LUCKFOX_SDK_COMMIT: 824b817f889c2cbff1d48fcdb18ab494a68f69d1
+  BOOTLIN_MUSL_VERSION: 2024.05-1
 
 jobs:
   fmt-clippy-test:
-    name: Format, Clippy & Workspace Tests
+    name: Format, Clippy, Workspace & Native C Unit Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,11 +34,35 @@ jobs:
       - name: Build release binary & check optional feature flags
         run: |
           cargo build --release -p streamd
+          cargo check --locked -p gamestream-server --no-default-features --all-targets
+          cargo check -p streamd --no-default-features --features "backend-test"
           cargo check -p streamd --features "backend-test,backend-rv1106,backend-usb-gadget"
           ./target/release/streamd --print-default-config > /dev/null
 
-  cross-armv7:
-    name: ARMv7 Linux Cross-Compile Check (RV1106 Target)
+      - name: Run native C IPC/socket/metrics unit tests
+        run: make -C native/rv1106-capture host-test
+
+      - name: Validate shell scripts syntax
+        run: |
+          for s in deploy/picokvm/*.sh deploy/S99streamd; do
+            sh -n "$s"
+          done
+          for s in scripts/*.sh; do
+            bash -n "$s"
+          done
+
+  msrv-check:
+    name: Rust MSRV 1.87 Locked Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.87.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace compiles with Rust 1.87.0 (--locked)
+        run: cargo check --workspace --all-targets --locked
+
+  cross-armv7-gnu:
+    name: ARMv7 Linux GNU Cross-Compile Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,16 +71,60 @@ jobs:
           targets: armv7-unknown-linux-gnueabihf
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install ARMv7 cross-compiler
+      - name: Install ARMv7 GNU cross-compiler
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-arm-linux-gnueabihf
 
       - name: Cross-compile streamd for armv7-unknown-linux-gnueabihf
-        env:
-          CC_armv7_unknown_linux_gnueabihf: arm-linux-gnueabihf-gcc
-          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+        run: bash scripts/cross-build-armv7.sh gnueabihf
+
+  cross-armv7-picokvm-bundle:
+    name: ARMv7 Musl Static + RV1106 uClibc RKMPI & Deployment Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache ARMv7 musl cross-compiler
+        id: cache-musl
+        uses: actions/cache@v4
+        with:
+          path: ~/cache/toolchains/armv7-eabihf--musl--stable-${{ env.BOOTLIN_MUSL_VERSION }}
+          key: bootlin-armv7-musl-${{ env.BOOTLIN_MUSL_VERSION }}
+
+      - name: Download ARMv7 musl cross-compiler
+        if: steps.cache-musl.outputs.cache-hit != 'true'
         run: |
-          cargo build --release --target armv7-unknown-linux-gnueabihf -p streamd
-          file target/armv7-unknown-linux-gnueabihf/release/streamd
-          ls -lh target/armv7-unknown-linux-gnueabihf/release/streamd
+          mkdir -p ~/cache/toolchains
+          curl -sSL "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-${BOOTLIN_MUSL_VERSION}.tar.xz" \
+            | tar -xJ -C ~/cache/toolchains
+
+      - name: Cache external Luckfox RV1106 SDK (toolchain + RKMPI/MPP/RGA/libdrm)
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/cache/luckfox-pico
+          key: luckfox-pico-rv1106-${{ env.LUCKFOX_SDK_COMMIT }}
+
+      - name: Prepare Luckfox RV1106 SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        env:
+          LUCKFOX_SDK_PATH: /home/runner/cache/luckfox-pico
+        run: bash scripts/prepare-luckfox-sdk.sh
+
+      - name: Build & verify complete PicoKVM ARMv7 bundle
+        env:
+          LUCKFOX_SDK_PATH: /home/runner/cache/luckfox-pico
+          CROSS_CC: /home/runner/cache/toolchains/armv7-eabihf--musl--stable-${{ env.BOOTLIN_MUSL_VERSION }}/bin/arm-linux-gcc
+        run: bash scripts/build-package.sh
+
+      - name: Upload PicoKVM deployment artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gamestream-picokvm-armv7
+          path: dist/gamestream-picokvm-armv7.tar.gz
+          if-no-files-found: error

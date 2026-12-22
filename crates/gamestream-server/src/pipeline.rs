@@ -2,7 +2,7 @@
 //! and Control UDP (ENet + Control V2 + InputSink with guaranteed disconnect reset).
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use media_core::{
     VideoError, VideoPayload, VideoSource,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::{watch, Mutex, Notify};
+use tokio::sync::{oneshot, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -29,24 +29,55 @@ use crate::session::{ActiveSession, SessionManager};
 
 /// Handle to a running streaming session's video/audio/control tasks.
 pub struct RunningPipeline {
+    pub generation: u64,
+    pub session_id: String,
     stop_tx: watch::Sender<bool>,
+    cancel_flag: Arc<AtomicBool>,
+    video_thread: Option<std::thread::JoinHandle<()>>,
     handles: Vec<JoinHandle<()>>,
     input_sink: Arc<dyn InputSink>,
+    idr_requested: Arc<AtomicBool>,
+    pending_bitrate_kbps: Arc<AtomicU32>,
 }
 
 impl Drop for RunningPipeline {
     fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
         let _ = self.input_sink.reset_all();
     }
 }
 
 impl RunningPipeline {
+    /// Request an immediate IDR keyframe from the active video source/encoder.
+    pub fn request_idr(&self) {
+        self.idr_requested.store(true, Ordering::Release);
+    }
+
+    /// Dynamically adjust target video bitrate (kbps) on the active video source/encoder.
+    pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        if (100..=200_000).contains(&bitrate_kbps) {
+            self.pending_bitrate_kbps
+                .store(bitrate_kbps, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Stop all pipeline tasks and guarantee `InputSink::reset_all()` is executed.
+    /// Joins the dedicated video OS thread on a blocking worker so the Tokio executor never stalls.
     pub async fn stop(mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
         for handle in self.handles.drain(..) {
             let _ = handle.await;
+        }
+        if let Some(vt) = self.video_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = vt.join();
+            })
+            .await;
         }
         if let Err(e) = self.input_sink.reset_all() {
             warn!(error = %e, "InputSink::reset_all failed during pipeline stop");
@@ -54,127 +85,296 @@ impl RunningPipeline {
     }
 }
 
-/// Spawn video, audio, and control UDP tasks sharing a single monotonic A/V session clock.
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_streaming_pipeline(
-    session: ActiveSession,
-    video_sock: Arc<UdpSocket>,
-    audio_sock: Arc<UdpSocket>,
-    control_sock: Arc<UdpSocket>,
-    mut video_source: Box<dyn VideoSource>,
-    mut video_encoder: Box<dyn VideoEncoder>,
-    mut audio_source: Option<Box<dyn AudioSource>>,
-    input_sink: Arc<dyn InputSink>,
-    metrics: Arc<RuntimeMetrics>,
-    sessions: Arc<Mutex<SessionManager>>,
-    session_timeout: Duration,
-    max_video_queue: usize,
-    audio_fec_enabled: bool,
-    fault_profile: NetworkFaultProfile,
-) -> Result<RunningPipeline, String> {
-    let negotiated = session.negotiated.clone().unwrap_or_default();
+/// Prepared video producer running on a single dedicated long-lived OS thread.
+///
+/// Running `configure`, `next_frame`, `recover`, AND `Drop` on the SAME dedicated OS thread
+/// guarantees two critical invariants on Linux:
+/// 1. `PR_SET_PDEATHSIG` tracks the creating OS thread; keeping the creator alive for the whole
+///    pipeline lifetime prevents Tokio blocking-pool thread retirement from killing `stream-capture`.
+/// 2. Blocking `stream-capture` shutdown on drop never stalls the single-core Tokio executor.
+pub struct PreparedVideoProducer {
+    go_tx: Option<oneshot::Sender<bool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    stop_tx: watch::Sender<bool>,
+    stop_rx: watch::Receiver<bool>,
+    cancel_flag: Arc<AtomicBool>,
+    idr_requested: Arc<AtomicBool>,
+    pending_bitrate_kbps: Arc<AtomicU32>,
+    video_queue: Arc<StdMutex<BoundedFrameQueue>>,
+    video_notify: Arc<Notify>,
+    generation: u64,
+}
 
-    let vcfg = VideoConfig {
-        width: negotiated.width,
-        height: negotiated.height,
-        fps: negotiated.fps,
-        bitrate_kbps: negotiated.bitrate_kbps,
-        codec: negotiated.codec,
-        intra_refresh: false,
-    };
-    video_source
-        .configure(&vcfg)
-        .map_err(|e| format!("video source configure: {e}"))?;
-    video_encoder
-        .configure(&vcfg)
-        .map_err(|e| format!("video encoder configure: {e}"))?;
-
-    let acfg = AudioConfig {
-        frame_duration_ms: negotiated.audio_packet_duration_ms,
-        ..Default::default()
-    };
-    if let Some(asrc) = audio_source.as_mut() {
-        if let Err(e) = asrc.configure(&acfg) {
-            warn!(error = %e, "audio source configure failed; falling back to silence");
-            audio_source = None;
+impl PreparedVideoProducer {
+    /// Abort a prepared producer cleanly off the Tokio executor (e.g. if session was superseded).
+    pub async fn abort(mut self) {
+        self.cancel_flag.store(true, Ordering::Release);
+        let _ = self.stop_tx.send(true);
+        if let Some(tx) = self.go_tx.take() {
+            let _ = tx.send(false);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = t.join();
+            })
+            .await;
         }
     }
+}
 
+/// Configure `video_source` & `video_encoder` on a single dedicated OS thread, returning a
+/// [`PreparedVideoProducer`] ready to be activated once session ownership is confirmed.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_video_producer(
+    generation: u64,
+    session_id: String,
+    vcfg: VideoConfig,
+    mut video_source: Box<dyn VideoSource>,
+    mut video_encoder: Box<dyn VideoEncoder>,
+    cancel_flag: Arc<AtomicBool>,
+    metrics: Arc<RuntimeMetrics>,
+    sessions: Arc<Mutex<SessionManager>>,
+    running_pipeline_slot: Arc<Mutex<Option<RunningPipeline>>>,
+    max_video_queue: usize,
+) -> Result<PreparedVideoProducer, String> {
     let (stop_tx, stop_rx) = watch::channel(false);
-    let session_clock = Instant::now();
     let idr_requested = Arc::new(AtomicBool::new(true));
-
-    // Shared bounded video queue between capture/encode producer and UDP sender/pacer
+    let pending_bitrate_kbps = Arc::new(AtomicU32::new(0));
     let video_queue = Arc::new(StdMutex::new(BoundedFrameQueue::new(
         max_video_queue.max(1),
     )));
     let video_notify = Arc::new(Notify::new());
 
-    // 1. Video producer blocking task (reads VideoSource -> VideoEncoder -> BoundedFrameQueue)
+    let (cfg_tx, cfg_rx) = oneshot::channel::<Result<(), String>>();
+    let (go_tx, go_rx) = oneshot::channel::<bool>();
+
     let prod_stop = stop_rx.clone();
+    let prod_stop_all = stop_tx.clone();
+    let prod_cancel = cancel_flag.clone();
     let prod_idr = idr_requested.clone();
+    let prod_bitrate = pending_bitrate_kbps.clone();
     let prod_queue = video_queue.clone();
     let prod_notify = video_notify.clone();
-    let prod_metrics = metrics.clone();
-    let video_producer = tokio::task::spawn_blocking(move || {
-        while !*prod_stop.borrow() {
-            if prod_idr.swap(false, Ordering::AcqRel) {
-                video_source.request_idr();
-                video_encoder.request_idr();
+    let prod_metrics = metrics;
+    let prod_sessions = sessions;
+    let prod_pipeline_slot = running_pipeline_slot;
+    let prod_session_id = session_id;
+    let rt_handle = tokio::runtime::Handle::current();
+
+    let thread = std::thread::Builder::new()
+        .name(format!("gs-vid-{generation}"))
+        .spawn(move || {
+            let cfg_res = (|| {
+                video_source
+                    .configure(&vcfg)
+                    .map_err(|e| format!("video source configure: {e}"))?;
+                video_encoder
+                    .configure(&vcfg)
+                    .map_err(|e| format!("video encoder configure: {e}"))?;
+                Ok::<(), String>(())
+            })();
+
+            if let Err(err) = cfg_res {
+                drop(video_source);
+                drop(video_encoder);
+                let _ = cfg_tx.send(Err(err));
+                return;
+            }
+            if cfg_tx.send(Ok(())).is_err() {
+                drop(video_source);
+                drop(video_encoder);
+                return;
             }
 
-            let raw_frame = match video_source.next_frame() {
-                Ok(f) => f,
-                Err(VideoError::Disconnected) => {
-                    warn!("video source disconnected; attempting recovery");
-                    prod_metrics.record_session_error();
-                    std::thread::sleep(Duration::from_millis(20));
-                    if let Err(e) = video_source.recover() {
-                        warn!(error = %e, "video source recovery failed");
-                        std::thread::sleep(Duration::from_millis(50));
-                    } else {
-                        prod_idr.store(true, Ordering::Release);
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    warn!(error = %e, "video source error");
-                    prod_metrics.record_session_error();
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-            };
+            // Wait for caller to confirm session is still active before entering capture loop
+            if !matches!(go_rx.blocking_recv(), Ok(true)) {
+                drop(video_source);
+                drop(video_encoder);
+                return;
+            }
 
-            let encoded = match raw_frame.payload {
-                VideoPayload::Encoded { .. } => raw_frame,
-                VideoPayload::RawNv12 { .. } => match video_encoder.encode(raw_frame) {
+            let mut fatal_exit = false;
+            while !*prod_stop.borrow() && !prod_cancel.load(Ordering::Acquire) {
+                let new_br = prod_bitrate.swap(0, Ordering::AcqRel);
+                if new_br > 0 {
+                    if let Err(e) = video_source.set_bitrate_kbps(new_br) {
+                        warn!(bitrate_kbps = new_br, error = %e, "video source bitrate update failed");
+                    }
+                    if let Err(e) = video_encoder.set_bitrate_kbps(new_br) {
+                        warn!(bitrate_kbps = new_br, error = %e, "video encoder bitrate update failed");
+                    }
+                }
+
+                if prod_idr.swap(false, Ordering::AcqRel) {
+                    video_source.request_idr();
+                    video_encoder.request_idr();
+                }
+
+                let raw_frame = match video_source.next_frame() {
                     Ok(f) => f,
-                    Err(e) => {
-                        warn!(error = %e, "video encoder error; attempting recovery");
-                        let _ = video_encoder.recover();
-                        prod_idr.store(true, Ordering::Release);
+                    Err(VideoError::HardwareUnavailable(msg)) => {
+                        warn!(error = %msg, "fatal hardware video source failure; tearing down session without test fallback");
+                        prod_metrics.record_session_error();
+                        fatal_exit = true;
+                        break;
+                    }
+                    Err(VideoError::Disconnected) => {
+                        if *prod_stop.borrow() || prod_cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        warn!("video source disconnected; attempting recovery");
+                        prod_metrics.record_session_error();
+                        match video_source.recover() {
+                            Ok(()) => {
+                                prod_idr.store(true, Ordering::Release);
+                            }
+                            Err(VideoError::HardwareUnavailable(msg)) => {
+                                warn!(error = %msg, "video source recovery exhausted; tearing down session");
+                                prod_metrics.record_session_error();
+                                fatal_exit = true;
+                                break;
+                            }
+                            Err(VideoError::Disconnected)
+                                if *prod_stop.borrow() || prod_cancel.load(Ordering::Acquire) =>
+                            {
+                                break;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "video source recovery attempt failed");
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        }
                         continue;
                     }
-                },
-            };
+                    Err(VideoError::Io(msg)) => {
+                        debug!(detail = %msg, "video source wait timeout / transient I/O");
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "video source error");
+                        prod_metrics.record_session_error();
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                };
 
-            let cap_us = encoded.capture_duration_us;
-            let enc_us = encoded.encode_duration_us;
-            let mut q = prod_queue.lock().unwrap();
-            let outcome = q.push(encoded);
-            let depth = q.len() as u32;
-            drop(q);
+                let encoded = match raw_frame.payload {
+                    VideoPayload::Encoded { .. } => raw_frame,
+                    VideoPayload::RawNv12 { .. } => match video_encoder.encode(raw_frame) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            warn!(error = %e, "video encoder error; attempting recovery");
+                            let _ = video_encoder.recover();
+                            prod_idr.store(true, Ordering::Release);
+                            continue;
+                        }
+                    },
+                };
 
-            prod_metrics.record_video_in(cap_us, enc_us, depth);
-            if let PushOutcome::DroppedStale { dropped, need_idr } = outcome {
-                prod_metrics.record_video_drop(dropped as u64, depth);
-                if need_idr {
-                    prod_idr.store(true, Ordering::Release);
+                let cap_us = encoded.capture_duration_us;
+                let enc_us = encoded.encode_duration_us;
+                let mut q = prod_queue.lock().unwrap();
+                let outcome = q.push(encoded);
+                let depth = q.len() as u32;
+                drop(q);
+
+                prod_metrics.record_video_in(cap_us, enc_us, depth);
+                if let PushOutcome::DroppedStale { dropped, need_idr } = outcome {
+                    prod_metrics.record_video_drop(dropped as u64, depth);
+                    if need_idr {
+                        prod_idr.store(true, Ordering::Release);
+                    }
                 }
+                prod_notify.notify_one();
             }
-            prod_notify.notify_one();
+
+            // Release video_source/encoder on the same OS thread that created them
+            drop(video_source);
+            drop(video_encoder);
+            if fatal_exit {
+                prod_cancel.store(true, Ordering::Release);
+                let _ = prod_stop_all.send(true);
+                rt_handle.spawn(async move {
+                    let mut sm = prod_sessions.lock().await;
+                    sm.terminate_if_session(&prod_session_id);
+                    drop(sm);
+                    let mut slot = prod_pipeline_slot.lock().await;
+                    if slot.as_ref().is_some_and(|p| p.generation == generation) {
+                        slot.take();
+                    }
+                });
+            }
+        })
+        .map_err(|e| format!("failed to spawn dedicated video producer thread: {e}"))?;
+
+    match cfg_rx.await {
+        Ok(Ok(())) => Ok(PreparedVideoProducer {
+            go_tx: Some(go_tx),
+            thread: Some(thread),
+            stop_tx,
+            stop_rx,
+            cancel_flag,
+            idr_requested,
+            pending_bitrate_kbps,
+            video_queue,
+            video_notify,
+            generation,
+        }),
+        Ok(Err(e)) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+            Err(e)
         }
-    });
+        Err(_) => {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = thread.join();
+            })
+            .await;
+            Err("video producer thread terminated unexpectedly during configure".into())
+        }
+    }
+}
+
+/// Activate a prepared video producer alongside audio and control UDP tasks sharing a single
+/// monotonic A/V session clock.
+#[allow(clippy::too_many_arguments)]
+pub fn activate_streaming_pipeline(
+    session: ActiveSession,
+    mut prepared: PreparedVideoProducer,
+    video_sock: Arc<UdpSocket>,
+    audio_sock: Arc<UdpSocket>,
+    control_sock: Arc<UdpSocket>,
+    mut audio_source: Option<Box<dyn AudioSource>>,
+    input_sink: Arc<dyn InputSink>,
+    metrics: Arc<RuntimeMetrics>,
+    sessions: Arc<Mutex<SessionManager>>,
+    running_pipeline_slot: Arc<Mutex<Option<RunningPipeline>>>,
+    session_timeout: Duration,
+    audio_fec_enabled: bool,
+    fault_profile: NetworkFaultProfile,
+) -> Result<RunningPipeline, String> {
+    let negotiated = session.negotiated.clone().unwrap_or_default();
+    let acfg = AudioConfig {
+        frame_duration_ms: negotiated.audio_packet_duration_ms,
+        ..Default::default()
+    };
+
+    let generation = prepared.generation;
+    let stop_tx = prepared.stop_tx.clone();
+    let stop_rx = prepared.stop_rx.clone();
+    let cancel_flag = prepared.cancel_flag.clone();
+    let idr_requested = prepared.idr_requested.clone();
+    let pending_bitrate_kbps = prepared.pending_bitrate_kbps.clone();
+    let video_queue = prepared.video_queue.clone();
+    let video_notify = prepared.video_notify.clone();
+    let session_clock = Instant::now();
+
+    if let Some(tx) = prepared.go_tx.take() {
+        let _ = tx.send(true);
+    }
+    let video_thread = prepared.thread.take();
 
     // 2. Video UDP sender + ping listener task
     let video_sender = {
@@ -251,7 +451,8 @@ pub fn spawn_streaming_pipeline(
                             ) {
                                 Ok(p) => p,
                                 Err(e) => {
-                                    warn!(error = %e, "video packetization failed");
+                                    warn!(error = %e, "video packetization failed; requesting IDR recovery");
+                                    idr.store(true, Ordering::Release);
                                     continue;
                                 }
                             };
@@ -390,6 +591,9 @@ pub fn spawn_streaming_pipeline(
         let metrics = metrics.clone();
         let idr = idr_requested.clone();
         let sessions = sessions.clone();
+        let pipeline_slot = running_pipeline_slot.clone();
+        let ctrl_session_id = session.session_id.clone();
+        let ctrl_cancel = cancel_flag.clone();
         let ctrl_key = if (negotiated.encryption_flags & encryption_flags::CONTROL_V2) != 0 {
             Some(session.rikey)
         } else {
@@ -401,18 +605,34 @@ pub fn spawn_streaming_pipeline(
             let mut codec = ControlCodec::new(ctrl_key);
             let mut recv_buf = [0u8; 4096];
             let mut watchdog = tokio::time::interval(Duration::from_secs(1));
+            let mut ever_connected = false;
+            let first_peer_deadline = Instant::now() + session_timeout;
 
             loop {
                 tokio::select! {
                     _ = stop.changed() => break,
                     _ = watchdog.tick() => {
-                        if enet.check_timeout() {
-                            warn!("control ENet peer timed out; resetting gamepad and terminating session");
+                        let timed_out = enet.check_timeout()
+                            || (!ever_connected && Instant::now() >= first_peer_deadline);
+                        if timed_out {
+                            warn!("control ENet peer timed out (or never connected after PLAY); resetting gamepad and terminating session");
                             codec.reset_gamepads();
                             let _ = input_sink.reset_all();
                             metrics.record_session_error();
-                            sessions.lock().await.terminate();
+                            let mut sm = sessions.lock().await;
+                            sm.terminate_if_session(&ctrl_session_id);
+                            drop(sm);
+                            ctrl_cancel.store(true, Ordering::Release);
                             let _ = stop_all.send(true);
+                            // H3 & H4: detach slot cleanup and guard by generation so control_task
+                            // never awaits pipeline_slot while stop() is joining control_task.
+                            let slot_ref = pipeline_slot.clone();
+                            tokio::spawn(async move {
+                                let mut slot = slot_ref.lock().await;
+                                if slot.as_ref().is_some_and(|p| p.generation == generation) {
+                                    slot.take();
+                                }
+                            });
                             break;
                         }
                         // Poll reserved rumble feedback from InputSink and forward if connected
@@ -442,6 +662,7 @@ pub fn spawn_streaming_pipeline(
                         for ev in events {
                             match ev {
                                 EnetEvent::Connected { addr, connect_data, .. } => {
+                                    ever_connected = true;
                                     info!(%addr, connect_data, "control ENet peer connected");
                                     sessions.lock().await.touch();
                                 }
@@ -449,8 +670,18 @@ pub fn spawn_streaming_pipeline(
                                     info!(reason, "control ENet peer disconnected; resetting gamepad");
                                     codec.reset_gamepads();
                                     let _ = input_sink.reset_all();
-                                    sessions.lock().await.terminate();
+                                    let mut sm = sessions.lock().await;
+                                    sm.terminate_if_session(&ctrl_session_id);
+                                    drop(sm);
+                                    ctrl_cancel.store(true, Ordering::Release);
                                     let _ = stop_all.send(true);
+                                    let slot_ref = pipeline_slot.clone();
+                                    tokio::spawn(async move {
+                                        let mut slot = slot_ref.lock().await;
+                                        if slot.as_ref().is_some_and(|p| p.generation == generation) {
+                                            slot.take();
+                                        }
+                                    });
                                     return;
                                 }
                                 EnetEvent::Packet { payload, .. } => {
@@ -519,8 +750,14 @@ pub fn spawn_streaming_pipeline(
     };
 
     Ok(RunningPipeline {
+        generation,
+        session_id: session.session_id,
         stop_tx,
-        handles: vec![video_producer, video_sender, audio_task, control_task],
+        cancel_flag,
+        video_thread,
+        handles: vec![video_sender, audio_task, control_task],
         input_sink,
+        idr_requested,
+        pending_bitrate_kbps,
     })
 }

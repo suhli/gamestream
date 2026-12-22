@@ -1,55 +1,54 @@
 # 实现状态与实机验证记录
 
-本文档严格区分 **已实现并经自动化测试验证**、**尚未经外部客户端/平台验证** 以及 **等待物理硬件接入** 的模块，不使用空实现或模拟结果宣称外部兼容已完成。
+本文档严格区分 **已实现并经自动化测试验证**、**已交叉编译链接验证（待板端运行）**、**尚未经外部客户端/实机验证** 以及 **后续硬件阶段预留模块**。
 
-## 一、已实现并经本机自动化测试验证的功能
+## 一、已实现并经自动化测试验证的功能
 
-- **设备发现与配对 (`gamestream-protocol` + `gamestream-server`)**
-  - mDNS `_nvstream._tcp.local.` 报文构造、查询匹配、防指针循环解析与异步广播任务。
-  - `/serverinfo` XML 响应（仅声明真实支持的 H.264/H.265 能力与 720p/1080p 30/60 模式）。
-  - 自签名 RSA-2048 X.509 证书与 PKCS#8 密钥生成/持久化（纯 Rust + `ring`，零 OpenSSL）。
-  - HTTPS mTLS（`rustls` 0.23）与客户端证书 SHA-256 指纹校验。
-  - 完整 5 阶段 Gen 7 PIN 配对（`getservercert` -> `clientchallenge` -> `serverchallengeresp` -> `clientpairingsecret` -> HTTPS `pairchallenge`），含错误 PIN 拒绝与持久化配对库、`unpair` 撤销授权。
-- **应用列表与会话管理**
-  - 固定单一入口：`HDMI Input`（`ID=1`、`IsHdrSupported=0`）及内置 PNG 封面。
-  - `/launch`、`/resume`、`/cancel`、单客户端互斥、会话超时、异常断线清理、重连及服务端主动终止。
-- **RTSP 协商**
-  - TCP RTSP `OPTIONS`、`DESCRIBE`、`SETUP`（audio/video/control）、`ANNOUNCE`（`a=x-nv-*` / `a=x-ss-*` 参数解析与宿主能力裁剪）、`PLAY`、`TEARDOWN`。
-- **视频传输**
-  - H.264 / H.265 Annex-B NAL 与 Access Unit 解析、SPS/PPS/VPS 缓存与 IDR 前自动注入。
-  - RTP + `NV_VIDEO_PACKET` + `video_short_frame_header` 封包、单/多块 GF(2^8) Reed-Solomon FEC 编解码与丢包恢复、`SS_ENC_VIDEO` AES-128-GCM 加密。
-  - 有界发送队列（默认 3 帧）、拥塞过期 P 帧丢弃 + IDR 恢复、帧内发送节奏控制。
-- **音频传输**
-  - 48kHz 双声道音频管线，支持预编码 Opus 直通（免重复编码）与 PCM 输入降级静音帧。
-  - Audio RTP (`pt=97`) + `SS_ENC_AUDIO` AES-128-CBC 加密 + RS(4,2) 音频 FEC (`pt=0xC7`)，与视频共享单调会话时钟。
-- **控制通道与手柄输入**
-  - 纯 Rust ENet UDP 服务端（握手、ACK、可靠/不可靠/无序传输、心跳超时、断线检测）。
-  - `SS_ENC_CONTROL_V2` AES-128-GCM 加密与递增序号防重放。
-  - `PTYPE_IDR_FRAME`、`PTYPE_INVALIDATE_REF_FRAMES`、`PTYPE_LOSS_STATS`、`PTYPE_INPUT_DATA`（`NV_MULTI_CONTROLLER_PACKET` 单手柄解析、键鼠解析预留、震动发送预留）。
-  - 正常 `/cancel`、ENet 断开及客户端异常失联超时后**强制调用 `InputSink::reset_all()` 清零手柄状态**。
-- **配置、测试后端、可观测性与管理 API**
-  - `streamd` CLI + TOML 配置 + 交互式 stdin `pin` / `status` / `clients` / `unpair` / `cancel` / `metrics`。
-  - 测试后端（循环预编码 H.264/H.265 文件源、合成 H.264/H.265 源、测试音频源、日志与断言输入后端、视频源断开恢复模拟、网络丢包/延迟/抖动模拟）。
-  - 分阶段无锁统计指标（采集/编码/封包+FEC/发送分离计量，默认关闭高频日志）及预留 JSON 管理 HTTP API（`/api/status`, `/api/metrics`, `/api/clients`, `/api/pin`, `/api/session/terminate`）。
+- **CI 与工具链基线**
+  - 修复 `socket2` `all` feature、`crypto.rs` MSRV 1.87 Clippy 告警及 workspace manifest 警告。
+  - 通过 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、release 构建、feature 组合检查与脚本语法检查。
+- **设备发现、配对、RTSP 与媒体/控制协议 (`gamestream-protocol` + `gamestream-server`)**
+  - mDNS `_nvstream._tcp.local.`、`/serverinfo` XML、自签名 RSA-2048 X.509/mTLS、5 阶段 Gen 7 PIN 配对、`HDMI Input` 应用入口、单客户端互斥与重连。
+  - RTSP `OPTIONS`/`DESCRIBE`/`SETUP`/`ANNOUNCE`/`PLAY`/`TEARDOWN` 与宿主能力裁剪。
+  - H.264/H.265 Annex-B 解析与参数集注入、视频/音频 RTP + RS-FEC + AES-GCM/CBC、纯 Rust ENet 控制通道与断线强制 `InputSink::reset_all()`。
+- **RV1106 双进程后端与二进制 IPC (`backend-rv1106` + `gamestream-server` + `streamd`)**
+  - 版本化二进制 Unix Domain Socket 协议（独立 `ctrl.sock` / `data.sock`，`SOCK_STREAM` + 16 字节帧头 + 48 字节视频元数据，控制帧上限 `4 KiB`、数据帧上限 `4 MiB`，严禁 JSON/Base64 视频封装）。
+  - `StreamBackendFactory` 正式工厂支持 `rv1106`、`test-file`、`test-synthetic`；选择 `rv1106` 失败时明确报错，绝不自动降级测试画面。
+  - `Rv1106VideoSource` 完整实现子进程监督、动态 IDR/码率下发、有限次数指数退避崩溃恢复（仅持续健康后才重置预算）、超时与取消清理。
+  - `streamd` 根据 CPU 核心数在单核设备自动采用 Tokio `current_thread` 运行时降低线程与内存开销，并支持后台无 stdin 运行与 `SIGTERM` 优雅退出。
+  - **自动化测试覆盖范围（明确区分层次）**：
+    - *内存 / Cursor 编解码层*：C `test_ipc_proto` 与 Rust `backend-rv1106::ipc` 单元测试覆盖帧头/元数据字节序、512 KiB 大尺寸 IDR 往返（`Cursor`）、畸形长度拒绝、32 位溢出边界（`u32::MAX`），以及视频 RTP/FEC 大尺寸 IDR（512 KiB / 1 MiB）与小帧线协议一致性的无 panic 回归测试。
+    - *真实 Unix Socket 传输层*：C `test_ipc_proto` 基于真实 `socketpair(AF_UNIX, SOCK_STREAM)` 验证 100 组并发控制写不交错、2 MiB 阻塞对端发送截止时间、`stop_fd` 取消发送以及并发阻塞收/发失败安全 `shutdown`；Rust `backend-rv1106` 测试覆盖分片/超时短读恢复与非阻塞 `WouldBlock` 续读。
+    - *模拟子进程与服务端生命周期层*：`backend-rv1106`、`gamestream-server` 与 `streamd` 集成测试使用模拟 `stream-capture` 进程验证 Annex-B 码流传输、动态 IDR/码率控制、重启预算上限（含卡死 `RECOVERING` 耗尽预算自动拆会话）、退避期间取消（不重复启动子进程）、并发超时停服无死锁、旧会话回滚不误删新会话、硬件失败不降级测试画面，以及 `streamd` 关闭 stdin 与保持打开空闲 stdin 两种场景下的 `SIGTERM` 优雅退出。
 
-## 二、尚未验证项（需外部客户端或目标平台）
+## 二、已实现并完成真实 SDK 交叉编译与打包验证（待实机运行）
 
-| 验证项 | 当前状态 | 说明 |
+| 模块 / 产物 | 验证内容 | 当前状态 |
 |---|---|---|
-| **真实 Moonlight 客户端连接与播放（PC / Android / iOS / Switch）** | **未验证（待人工实测）** | 当前沙箱开发环境无 GUI 与真实 Moonlight 客户端；所有端到端测试均基于自建协议客户端完成。需使用真实 Moonlight 连接 `streamd --video-file <real.h264>` 实测配对、画面播放、音频与手柄输入，并将结果补充至下方表格。 |
-| **Linux / macOS 宿主实测** | **Windows 已实测；Linux 通过 CI 验证；macOS 未验证** | 本机为 Windows 11 + Rust 1.97.1 MSVC；Linux 宿主与 ARMv7 交叉编译由 `.github/workflows/ci.yml` 覆盖；macOS 暂未验证。 |
-| **ARMv7 32 位交叉编译产物运行** | **已配置 CI 与脚本；本机未安装 ARMv7 linker** | 本机 Windows 环境未安装 `arm-linux-gnueabihf-gcc`，交叉编译检查配置在 GitHub Actions `cross-armv7` 任务与 `scripts/cross-build-armv7.sh`。 |
-| **256MB 嵌入式实机性能与 RSS (<32MB, <5ms/帧)** | **未测量（优化目标，待实机测试）** | 仅在目标 PicoKVM 硬件上测量后再填写实测数据。 |
+| `native/rv1106-capture` (`stream-capture`) | 独立实现 V4L2 MPLANE+DMABUF、HDMI DV_TIMINGS/`SOURCE_CHANGE`、RKMPI MB Pool 引用计数保护、H.264/H.265 VENC、可选 RGA2 硬缩放及 `--probe`/`--capture-test`/`--benchmark`；已使用真实 Luckfox uClibc GCC 8.3.0 与真实 `librockit.so`/`librockchip_mpp.so.1`/`librga.so` 零告警编译链接并通过 `file`/`readelf` ABI 校验 | **已实现、已真实 SDK 编译链接；待 PicoKVM 实机运行** |
+| `streamd` (`armv7-unknown-linux-musleabihf`) | 全静态 ARMv7-A hard-float 二进制（零动态 `NEEDED` 依赖） | **已交叉编译并校验静态 ELF；待 PicoKVM 实机运行** |
+| `streamd` (`armv7-unknown-linux-gnueabihf`) | 动态 ARMv7-A GNU hard-float 二进制 | **已交叉编译并校验 ELF** |
+| `dist/gamestream-picokvm-armv7.tar.gz` | 完整部署包（含 `streamd`、`stream-capture`、`streamd.toml`、5 个板端脚本、`README.md`、`SHA256SUMS`） | **已生成并校验；待上传开发板实测** |
+| 原厂接管/恢复与宿主机部署脚本 | 依据 `LuckfoxTECH/kvm` 实码分析实现 watchdog-safe 优雅停服（绝不 `kill -9`）、设备占用检测与可逆恢复；`sh -n` / `bash -n` 语法通过 | **已实现并语法检查；待 PicoKVM 实机验证** |
+
+## 三、待实机与外部客户端验证项
+
+| 验证项 | 当前状态 | 验证方法 |
+|---|---|---|
+| **PicoKVM 实机 `probe` / `takeover` / `restore`（不触发 watchdog 重启）** | **待实机验证** | `KVM_HOST=<IP> ./scripts/probe-board.sh` 与 `./scripts/e2e-board-validate.sh` |
+| **真实 HDMI-IN + RKMPI VENC 采集与 `ffprobe`/`ffmpeg` 真解码** | **待实机验证** | `KVM_HOST=<IP> ./scripts/test-hdmi.sh h264 10` 及 `h265 10` |
+| **HDMI 热插拔 / NS2 休眠唤醒 / 动态分辨率切换** | **待实机验证** | 见 [docs/hardware-validation.md](hardware-validation.md) |
+| **1080p60 实测 FPS、码率、P50/P95/P99 本地延迟、CPU 与 RSS** | **待实机验证** | `stream-capture --benchmark --duration 60` |
+| **真实 Moonlight 客户端连接与播放（PC / Android / iOS / Switch）** | **待实机验证** | 连接板端 `streamd` 验证配对、画面、IDR/码率控制与断线清理 |
 
 ### 真实 Moonlight 客户端验证记录表（待实测填写）
 
 | 客户端版本 / 平台 | mDNS 发现 | 手动 IP | PIN 配对 | H.264 播放 | H.265 播放 | 音频 | 手柄输入与断线复位 | 备注 |
 |---|---|---|---|---|---|---|---|---|
-| Moonlight PC (Qt) | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 使用 `scripts/generate-fixtures.sh` 生成真实 H.264 后实测 |
+| Moonlight PC (Qt) | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 连接板端 `streamd` 实测 |
 | Moonlight Android | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 验证 RSA-2048 `SHA256withRSA` 兼容性 |
 
-## 三、等待物理硬件接入的功能
+## 四、后续阶段预留模块
 
-- **`backend-rv1106`**：等待 Luckfox PicoKVM Base 硬件与官方 RV1106 RKMPI SDK 到手后，接入 VI（TC358743 HDMI-IN）、VPSS、VENC（H.264/H.265 硬编）、DMA-BUF 及 HDMI I2S ALSA 音频采集。当前明确返回 `VideoError::HardwareUnavailable`。
-- **`backend-usb-gadget`**：等待硬件 OTG 线缆与 Nintendo Switch / Switch 2 实机对接后，接入 Linux configfs `/dev/hidg*` 或 USB Raw Gadget（NS2 Pro 手柄协议）。当前 HID 报告映射逻辑已完成单元测试，硬件 I/O 接口明确返回 `InputError::Unsupported` / `NotReady`。
-- **真 PCM -> Opus 编码器（`libopus` FFI）**：当前支持预编码 Opus 零拷贝直通以及无音频/无 `libopus` 时的 RFC 6716 静音降级；待目标 Buildroot 确认 `libopus` 库后通过可选 Cargo feature 接入实时 PCM 编码。
+- **HDMI 真实音频采集**：当前使用静音音频后端（`test-silence`），保留 `AudioSource` 与 `Rv1106AudioSource` 接口供后续接入 HDMI I2S ALSA + `libopus`。
+- **USB Gadget 真实手柄输出 (`backend-usb-gadget`)**：当前使用日志输入后端（`log`），保留 `InputSink` 与 HID 映射供后续接入 Linux configfs `/dev/hidg*` / USB Raw Gadget。

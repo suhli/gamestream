@@ -633,8 +633,8 @@ mod rsa_keygen {
         #[inline]
         fn mul(&self, a: &BigUint<16>, b: &BigUint<16>) -> BigUint<16> {
             let mut t = [0u64; 18];
-            for i in 0..16 {
-                let ai = a.0[i] as u128;
+            for &limb in &a.0 {
+                let ai = limb as u128;
                 let mut carry = 0u128;
                 for (j, slot) in t.iter_mut().enumerate().take(16) {
                     let prod = ai * (b.0[j] as u128) + (*slot as u128) + carry;

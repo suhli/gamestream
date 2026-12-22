@@ -225,8 +225,19 @@ impl VideoPacketizer {
         };
 
         // Total payload carried across data shards = 8B short frame header + frame_body.
-        let total_payload_len = SHORT_FRAME_HEADER_LEN + frame_body.len();
+        let total_payload_len = SHORT_FRAME_HEADER_LEN
+            .checked_add(frame_body.len())
+            .ok_or_else(|| ProtocolError::MalformedPacket("video frame length overflow".into()))?;
         let total_data_shards = total_payload_len.div_ceil(self.packet_size).max(1);
+        // `encode_fec_info` stores 10-bit shard counts (max 1023 per block) across up to 4 blocks.
+        const MAX_SHARDS_PER_BLOCK_NO_FEC: usize = 1023;
+        const MAX_FEC_BLOCKS: usize = 4;
+        if total_data_shards > MAX_FEC_BLOCKS * MAX_SHARDS_PER_BLOCK_NO_FEC {
+            return Err(ProtocolError::MalformedPacket(format!(
+                "video frame too large for packetizer ({} bytes -> {} shards at packet_size={})",
+                total_payload_len, total_data_shards, self.packet_size
+            )));
+        }
         let last_payload_len = total_payload_len - (total_data_shards - 1) * self.packet_size;
 
         let short_hdr = VideoShortFrameHeader {
@@ -246,11 +257,13 @@ impl VideoPacketizer {
         combined.put_slice(&frame_body);
 
         // Split into 1..=4 FEC blocks (matching Sunshine multiFecBlocks 2-bit block index)
-        let block_count = total_data_shards.div_ceil(MAX_DATA_SHARDS_PER_BLOCK).min(4);
+        let block_count = total_data_shards
+            .div_ceil(MAX_DATA_SHARDS_PER_BLOCK)
+            .min(MAX_FEC_BLOCKS);
         let shards_per_block = total_data_shards.div_ceil(block_count);
         let last_block_idx = (block_count - 1) as u8;
 
-        let mut packets = Vec::with_capacity(total_data_shards + block_count * 4);
+        let mut packets = Vec::with_capacity(total_data_shards.saturating_add(block_count * 4));
         let mut global_data_idx = 0usize;
 
         for block_idx in 0..block_count {
@@ -259,18 +272,43 @@ impl VideoPacketizer {
                 break;
             }
 
-            let parity_shards = if self.fec_enabled && self.fec_percentage > 0 {
-                let pct = (block_data_shards * self.fec_percentage as usize).div_ceil(100);
-                pct.max(self.min_required_fec_packets)
-                    .min(255 - block_data_shards)
+            // GF(2^8) RS-FEC requires data_shards + parity_shards <= 255, and Moonlight infers
+            // parity_shards directly from `fec_pct_field` as ceil(data_shards * fec_pct / 100).
+            // Choose a representable percentage (1..=255) that satisfies `min_required_fec_packets`
+            // where possible and fits within `255 - block_data_shards`, then derive `parity_shards`
+            // from THAT EXACT wire percentage so sender and receiver never disagree.
+            let (fec_pct_field, parity_shards) = if self.fec_enabled && self.fec_percentage > 0 {
+                match 255usize.checked_sub(block_data_shards) {
+                    Some(max_parity) if max_parity > 0 => {
+                        let desired_parity = block_data_shards
+                            .saturating_mul(self.fec_percentage as usize)
+                            .div_ceil(100)
+                            .max(self.min_required_fec_packets)
+                            .min(max_parity);
+                        let mut pct = self.fec_percentage.max(1) as usize;
+                        if desired_parity > 0
+                            && block_data_shards.saturating_mul(pct).div_ceil(100) < desired_parity
+                        {
+                            pct = ((desired_parity - 1).saturating_mul(100) / block_data_shards
+                                + 1)
+                            .min(255);
+                        }
+                        while pct > 0
+                            && block_data_shards.saturating_mul(pct).div_ceil(100) > max_parity
+                        {
+                            pct -= 1;
+                        }
+                        if pct > 0 {
+                            let actual_parity = block_data_shards.saturating_mul(pct).div_ceil(100);
+                            (pct as u8, actual_parity)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    _ => (0, 0),
+                }
             } else {
-                0
-            };
-
-            let fec_pct_field = if parity_shards > 0 {
-                self.fec_percentage
-            } else {
-                0
+                (0, 0)
             };
             let multi_fec_blocks =
                 NvVideoPacketHeader::encode_multi_fec_blocks(block_idx as u8, last_block_idx);
@@ -338,13 +376,13 @@ impl VideoPacketizer {
             }
 
             if parity_shards > 0 {
-                let codec = self
-                    .fec_cache
-                    .entry((block_data_shards, parity_shards))
-                    .or_insert_with(|| {
-                        ReedSolomonCodec::new(block_data_shards, parity_shards)
-                            .expect("valid FEC shard counts")
-                    });
+                let codec = match self.fec_cache.entry((block_data_shards, parity_shards)) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let rs = ReedSolomonCodec::new(block_data_shards, parity_shards)?;
+                        e.insert(rs)
+                    }
+                };
 
                 let refs: Vec<&[u8]> = data_wire_shards.iter().map(|s| s.as_slice()).collect();
                 let mut parity_bufs = vec![Vec::new(); parity_shards];
@@ -474,7 +512,11 @@ pub fn reconstruct_video_frame(
             }
         }
 
-        if parity_shards > 0 {
+        let missing_data = shard_slots
+            .iter()
+            .take(acc.data_shards)
+            .any(|slot| slot.is_none());
+        if parity_shards > 0 && missing_data {
             let rs = ReedSolomonCodec::new(acc.data_shards, parity_shards)?;
             rs.reconstruct(&mut shard_slots)?;
         }
@@ -581,5 +623,51 @@ mod tests {
         let rec2 = reconstruct_video_frame(&pkts2[1..], None).unwrap();
         assert_eq!(rec2.frame_type, FrameType::PFrame);
         assert_eq!(rec2.annex_b, &frame_data[..2500]);
+    }
+
+    #[test]
+    fn large_idr_frames_never_panic_with_fec_enabled() {
+        // 512 KiB IDR at 512-byte packets (1025 shards across 4 blocks = 257/block > GF256 255)
+        let big_512k = vec![0x65u8; 512 * 1024];
+        let mut p512 = VideoPacketizer::new(512, true, 20, 2, None);
+        let pkts_512 = p512
+            .packetize_frame(&big_512k, FrameType::Idr, 90_000, 2_000)
+            .expect("512 KiB IDR at 512B MTU must not panic");
+        let rec_512 = reconstruct_video_frame(&pkts_512, None).unwrap();
+        assert_eq!(rec_512.annex_b.len(), big_512k.len());
+
+        // 1 MiB IDR at 1024-byte packets (1025 shards across 4 blocks)
+        let big_1m = vec![0x41u8; 1024 * 1024];
+        let mut p1024 = VideoPacketizer::new(1024, true, 20, 2, None);
+        let pkts_1m = p1024
+            .packetize_frame(&big_1m, FrameType::Idr, 180_000, 3_000)
+            .expect("1 MiB IDR at 1024B MTU must not panic");
+        let rec_1m = reconstruct_video_frame(&pkts_1m, None).unwrap();
+        assert_eq!(rec_1m.annex_b.len(), big_1m.len());
+
+        // Unrepresentably huge frame (> 4 * 1023 shards) returns Err cleanly instead of panicking
+        let huge = vec![0xAAu8; 4 * 1024 * 512];
+        assert!(p512
+            .packetize_frame(&huge, FrameType::Idr, 270_000, 4_000)
+            .is_err());
+
+        // M4 regression: small 1-shard frame with min_required_fec_packets=2 must advertise a
+        // wire fec_percentage whose ceil(data_shards * wire_pct / 100) equals exact emitted parity.
+        let mut small_pkt = VideoPacketizer::new(1024, true, 20, 2, None);
+        let small_frame = vec![0x41u8; 400];
+        let small_pkts = small_pkt
+            .packetize_frame(&small_frame, FrameType::PFrame, 360_000, 100)
+            .unwrap();
+        let first_nv = NvVideoPacketHeader::parse(&small_pkts[0][RTP_HEADER_LEN..]).unwrap();
+        let (ds, _si, wire_pct) = NvVideoPacketHeader::decode_fec_info(first_nv.fec_info);
+        assert_eq!(ds, 1);
+        let wire_implied_parity = ds.saturating_mul(wire_pct as usize).div_ceil(100);
+        let actual_emitted_parity = small_pkts.len() - ds;
+        assert_eq!(wire_implied_parity, actual_emitted_parity);
+        assert!(actual_emitted_parity >= 2);
+        // Verify RS recovery works when the single data packet is lost
+        let lossy: Vec<Vec<u8>> = small_pkts.into_iter().skip(1).collect();
+        let rec = reconstruct_video_frame(&lossy, None).unwrap();
+        assert_eq!(rec.annex_b, small_frame);
     }
 }

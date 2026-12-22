@@ -1,0 +1,90 @@
+name: Build PicoKVM Release Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      luckfox_sdk_commit:
+        description: "Pinned LuckfoxTECH/luckfox-pico commit SHA"
+        required: false
+        default: "824b817f889c2cbff1d48fcdb18ab494a68f69d1"
+        type: string
+      also_check_armv7_gnu:
+        description: "Also run ARMv7 GNU dynamic build verification (separate from uClibc PicoKVM bundle)"
+        required: false
+        default: false
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+  BOOTLIN_MUSL_VERSION: 2024.05-1
+
+jobs:
+  build-picokvm-bundle:
+    name: Build Complete PicoKVM ARMv7 Bundle (Static Musl + uClibc RKMPI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache ARMv7 musl cross-compiler
+        id: cache-musl
+        uses: actions/cache@v4
+        with:
+          path: ~/cache/toolchains/armv7-eabihf--musl--stable-${{ env.BOOTLIN_MUSL_VERSION }}
+          key: bootlin-armv7-musl-${{ env.BOOTLIN_MUSL_VERSION }}
+
+      - name: Download ARMv7 musl cross-compiler
+        if: steps.cache-musl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/cache/toolchains
+          curl -sSL "https://toolchains.bootlin.com/downloads/releases/toolchains/armv7-eabihf/tarballs/armv7-eabihf--musl--stable-${BOOTLIN_MUSL_VERSION}.tar.xz" \
+            | tar -xJ -C ~/cache/toolchains
+
+      - name: Cache external Luckfox RV1106 SDK
+        id: cache-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/cache/luckfox-pico
+          key: luckfox-pico-rv1106-${{ inputs.luckfox_sdk_commit }}
+
+      - name: Prepare external Luckfox RV1106 SDK
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        env:
+          LUCKFOX_SDK_PATH: /home/runner/cache/luckfox-pico
+          LUCKFOX_SDK_COMMIT: ${{ inputs.luckfox_sdk_commit }}
+        run: bash scripts/prepare-luckfox-sdk.sh
+
+      - name: Build & verify complete PicoKVM ARMv7 bundle
+        env:
+          LUCKFOX_SDK_PATH: /home/runner/cache/luckfox-pico
+          CROSS_CC: /home/runner/cache/toolchains/armv7-eabihf--musl--stable-${{ env.BOOTLIN_MUSL_VERSION }}/bin/arm-linux-gcc
+        run: bash scripts/build-package.sh
+
+      - name: Upload PicoKVM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gamestream-picokvm-armv7
+          path: dist/gamestream-picokvm-armv7.tar.gz
+          if-no-files-found: error
+
+  check-armv7-gnu:
+    name: Optional ARMv7 GNU Dynamic Build Check
+    if: inputs.also_check_armv7_gnu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-gnueabihf
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install ARMv7 GNU cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: Cross-compile streamd for armv7-unknown-linux-gnueabihf
+        run: bash scripts/cross-build-armv7.sh gnueabihf

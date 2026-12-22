@@ -3,6 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "backend-rv1106")]
+use backend_rv1106::Rv1106Config;
 use backend_test::NetworkFaultProfile;
 use gamestream_protocol::{
     DEFAULT_AUDIO_PORT, DEFAULT_CONTROL_PORT, DEFAULT_HTTPS_PORT, DEFAULT_HTTP_PORT,
@@ -32,6 +34,8 @@ pub struct ServerConfig {
     pub audio_port: u16,
     /// Optional management HTTP API port (disabled when `None`).
     pub management_port: Option<u16>,
+    /// Bind address for the optional management HTTP API (defaults to loopback `127.0.0.1`).
+    pub management_bind_addr: IpAddr,
 
     /// Enable `_nvstream._tcp.local.` mDNS broadcaster.
     pub mdns_enabled: bool,
@@ -49,6 +53,9 @@ pub struct ServerConfig {
 
     /// Video pipeline configuration.
     pub video: VideoSettings,
+    /// Rockchip RV1106 native capture/encode process configuration.
+    #[cfg(feature = "backend-rv1106")]
+    pub rv1106: Rv1106Config,
     /// Audio pipeline configuration.
     pub audio: AudioSettings,
     /// Input backend configuration.
@@ -118,12 +125,15 @@ impl Default for ServerConfig {
             control_port: DEFAULT_CONTROL_PORT,
             audio_port: DEFAULT_AUDIO_PORT,
             management_port: None,
+            management_bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             mdns_enabled: true,
             data_dir: PathBuf::from("./data"),
             static_pin: None,
             pairing_timeout_secs: 60,
             session_timeout_secs: 15,
             video: VideoSettings::default(),
+            #[cfg(feature = "backend-rv1106")]
+            rv1106: Rv1106Config::default(),
             audio: AudioSettings::default(),
             input: InputSettings::default(),
             observability: ObservabilitySettings::default(),

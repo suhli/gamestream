@@ -2,6 +2,8 @@
 name = "media-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Hardware-agnostic video/audio traits, Annex-B NAL/AU parser, and bounded queues for GameStream"
 
@@ -9,4 +11,3 @@ description = "Hardware-agnostic video/audio traits, Annex-B NAL/AU parser, and 
 bytes = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }

@@ -2,15 +2,19 @@
 name = "backend-rv1106"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
-description = "Feature-gated Rockchip RV1106 RKMPI hardware backend interface boundary (awaiting hardware/SDK)"
+description = "Rockchip RV1106 dual-process hardware video backend (binary Unix IPC client supervising native stream-capture)"
 
 [features]
 default = []
-# Enable only when building against the official Luckfox/Rockchip RV1106 Buildroot SDK headers & librockit.so
+# Retained for backward feature-flag compatibility; RV1106 hardware capture runs out-of-process
+# via `stream-capture` (uClibc + RKMPI) over local binary Unix Domain Socket IPC.
 rkmpi-ffi = []
 
 [dependencies]
+bytes = { workspace = true }
 media-core = { workspace = true }
 serde = { workspace = true }
 tracing = { workspace = true }

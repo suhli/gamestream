@@ -218,6 +218,21 @@ impl SessionManager {
         }
     }
 
+    /// Terminate ONLY if the active session matches `session_id` (prevents a stale PLAY rollback
+    /// or late task from erasing a replacement session).
+    pub fn terminate_if_session(&mut self, session_id: &str) -> Option<ActiveSession> {
+        if self
+            .active
+            .as_ref()
+            .map(|s| s.session_id == session_id)
+            .unwrap_or(false)
+        {
+            self.active.take()
+        } else {
+            None
+        }
+    }
+
     /// Expire the session if inactive longer than `timeout`.
     pub fn expire_if_timed_out(&mut self) -> Option<ActiveSession> {
         if let Some(s) = &self.active {

@@ -9,11 +9,11 @@
 | **Sunshine** | `https://github.com/LizardByte/Sunshine` | 公开可访问 | GPL-3.0 | 完整 GameStream 服务端参考（`nvhttp.cpp`、`rtsp.cpp`、`stream.cpp`、`crypto.cpp`、`input.cpp`） | 仅作为协议行为与兼容性规范参考；不直接复制代码，不引入桌面捕获/虚拟显示器/应用管理模块 |
 | **moonlight-common-c** | `https://github.com/moonlight-stream/moonlight-common-c` | 公开可访问 | GPL-3.0（第三方 `enet` MIT、`reedsolomon` BSD/MIT） | 权威 Moonlight 客户端协议核心库（`RtspConnection.c`、`SdpGenerator.c`、`VideoStream.c`、`RtpVideoQueue.c`、`VideoDepacketizer.c`、`AudioStream.c`、`ControlStream.c`、`Input.h`） | 仅作为客户端解析行为、头部字节序、加密 IV、FEC 矩阵及控制报文格式的兼容性依据；不直接链接或拷贝源码 |
 | **cube-moonlight** | `https://github.com/KCMOStealthRT/cube-moonlight` | 调研时未在公开索引中检索到（可能为私有、已更名或已删除） | 未确认 | 未验证 | 暂不依赖；若后续可访问再补充对比 |
-| **LuckfoxTECH/kvm** | `https://github.com/LuckfoxTECH/kvm` | 公开可访问（基于 JetKVM 适配） | GPL-2.0 | Luckfox PicoKVM 完整 IP-KVM 应用（RV1106G3 + TC358743 HDMI-IN + RKMPI + USB Gadget + WebRTC） | 仅参考硬件拓扑、TC358743 + RKMPI 管线结构及 USB Gadget 配置方式；不拷贝 GPL-2.0 源码 |
-| **luckfox-eng29/kvm_video** | `https://github.com/luckfox-eng29/kvm_video` | 仅检索到同账号 `luckfox-eng29/kvm` 下的视频采集模块，独立 `kvm_video` 仓库在当前无直连外网沙箱中未拉取验证 | 预计 GPL-2.0（待拉取仓库确认） | 待硬件 SDK 到手后核验 | 仅待硬件接入阶段用于核对 RKMPI VI/VPSS/VENC 参数与封装细节 |
+| **LuckfoxTECH/kvm** | `https://github.com/LuckfoxTECH/kvm` | 公开可访问（基于 JetKVM 适配） | GPL-2.0 | Luckfox PicoKVM 完整 IP-KVM 应用（RV1106G3 + V4L2 HDMI-IN + RKMPI + USB Gadget + WebRTC） | 仅参考进程托管、`nativeipc` 监督与 `/dev/watchdog` 关闭行为；不拷贝 GPL-2.0 源码 |
+| **luckfox-eng29/kvm_video** | `https://github.com/luckfox-eng29/kvm_video` | 公开可访问（已在外部缓存目录完成实码调研） | GPL-2.0 | 原厂 V4L2 MPLANE+DMABUF + RKMPI VENC 采集进程 | 仅参考设备节点、V4L2 与 RKMPI 调用约定；本项目在 `native/rv1106-capture/` 独立实现，不拷贝 GPL-2.0 源码 |
 | **jetkvm/rv1106-system** | `https://github.com/jetkvm/rv1106-system` | 公开可访问 | 混合（Buildroot/Linux GPL-2.0 + Rockchip 专有 RKMPI 二进制库） | RV1106 Buildroot 固件构建系统、内核、工具链与 RKMPI 运行库 | 仅作为 ARMv7 Cortex-A7 目标平台 ABI、浮点约定（`eabihf`）与 Buildroot 集成参考 |
 
-> **许可证策略**：本项目 Rust 核心代码为独立净室编写（默认 MIT OR Apache-2.0 兼容结构），避免混入 GPL-2.0 / GPL-3.0 源码。未来接入 Rockchip 专有 RKMPI C 库（`librockit.so` 等）时，通过独立的 feature-gated crate `backend-rv1106` 进行 C FFI 动态链接边界隔离。
+> **许可证策略**：本项目 Rust 核心代码与 `native/rv1106-capture/` 原生 C 采集进程均为独立净室编写（`MIT OR Apache-2.0`），不混入 GPL-2.0 / GPL-3.0 源码。Rockchip RKMPI 头文件与预编译库位于仓库外部缓存（`LUCKFOX_SDK_PATH`），通过独立 uClibc 子进程 `stream-capture` 与静态 musl Rust 进程 `streamd` 解耦通信（详见 [docs/rv1106-architecture.md](rv1106-architecture.md)）。
 
 ---
 
@@ -89,4 +89,4 @@
 - **已在本开发环境通过自动化测试验证**：所有协议序列化/反序列化、5 阶段配对加密握手、mTLS 证书校验、RTSP/SDP 协商、H.264/H.265 NALU/AU 解析、RTP 分片、Video/Audio RS-FEC 丢包恢复、AES-128-GCM/CBC 加解密、纯 Rust ENet 握手与控制输入、手柄断线复位、故障注入（丢包/延迟/抖动/视频源断开恢复/客户端异常断线）、会话生命周期与长时间稳定性测试。
 - **尚未验证（需外部条件）**：
   1. **真实 Moonlight 客户端（PC/Android/iOS/Switch）实机连接与画面播放**：当前无 GUI/Moonlight 客户端环境，需在局域网中使用真实 Moonlight 客户端连接 `streamd` 并单独记录实测结果（见 `docs/verification-status.md`）。
-  2. **Luckfox PicoKVM Base (RV1106G3) 实机运行**：硬件与 RKMPI SDK 尚未到手，`backend-rv1106` 与 `backend-usb-gadget` 仅建立接口、配置与构建边界，不编造虚假硬件实现。
+  2. **Luckfox PicoKVM Base (RV1106G3) 实机运行**：`native/rv1106-capture`（已使用真实外部 Luckfox SDK 交叉编译链接）与 `backend-rv1106` 已完整实现并通过模拟子进程集成测试，但仍待连接实体 PicoKVM 开发板完成真实 HDMI/VENC/watchdog 验证（详见 [docs/hardware-validation.md](hardware-validation.md)）。`backend-usb-gadget` 仍作为后续硬件手柄输出阶段的预留扩展。

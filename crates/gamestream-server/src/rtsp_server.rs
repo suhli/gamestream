@@ -5,8 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gamestream_protocol::rtsp::{
-    build_describe_sdp, parse_announce_sdp, HostRtspCapabilities, RtspMethod, RtspRequest,
-    RtspResponse, SetupTrack,
+    build_describe_sdp, parse_announce_sdp, RtspMethod, RtspRequest, RtspResponse, SetupTrack,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -81,16 +80,7 @@ async fn handle_rtsp_connection(
 
 async fn handle_rtsp_request(req: &RtspRequest, state: &Arc<ServerState>) -> RtspResponse {
     let cseq = req.cseq();
-    let caps = HostRtspCapabilities {
-        max_width: 1920,
-        max_height: 1080,
-        max_fps: 60,
-        max_bitrate_kbps: state.config.video.bitrate_kbps.max(20_000),
-        hevc_supported: state.config.video.enable_h265,
-        audio_enabled: state.config.audio.enabled,
-        fec_percentage: state.config.video.fec_percentage,
-        ..Default::default()
-    };
+    let caps = state.effective_rtsp_capabilities();
 
     match req.method {
         RtspMethod::Options => RtspResponse::ok(cseq).with_header(
@@ -181,12 +171,17 @@ async fn handle_rtsp_request(req: &RtspRequest, state: &Arc<ServerState>) -> Rts
         }
 
         RtspMethod::Play => {
+            if state.is_shutting_down() {
+                return RtspResponse::error(503, "Service Unavailable", cseq);
+            }
             let session = match state.sessions.lock().await.mark_streaming() {
                 Ok(s) => s,
                 Err(_) => return RtspResponse::error(454, "Session Not Found", cseq),
             };
+            let sid = session.session_id.clone();
             if let Err(e) = state.start_pipeline(session).await {
-                warn!(error = %e, "failed to start streaming pipeline");
+                warn!(error = %e, session_id = %sid, "failed to start streaming pipeline; rolling back only matching session");
+                state.sessions.lock().await.terminate_if_session(&sid);
                 state.metrics.record_session_error();
                 return RtspResponse::error(500, "Pipeline Start Failed", cseq);
             }

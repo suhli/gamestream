@@ -1,4 +1,6 @@
 /target
+/dist
+native/rv1106-capture/build
 **/*.rs.bk
 *.pdb
 .DS_Store

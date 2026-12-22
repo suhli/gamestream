@@ -2,10 +2,17 @@
 name = "gamestream-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Lightweight embedded GameStream server orchestrating nvhttp/mTLS, mDNS, RTSP, RTP/FEC, and ENet control"
 
+[features]
+default = ["backend-rv1106"]
+backend-rv1106 = ["dep:backend-rv1106"]
+
 [dependencies]
+backend-rv1106 = { workspace = true, optional = true }
 backend-test = { workspace = true }
 bytes = { workspace = true }
 gamestream-protocol = { workspace = true }
@@ -15,7 +22,6 @@ input-core = { workspace = true }
 media-core = { workspace = true }
 rand = { workspace = true }
 rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

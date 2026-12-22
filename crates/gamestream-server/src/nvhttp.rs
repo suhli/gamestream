@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gamestream_protocol::codec_support;
 use gamestream_protocol::pairing::PairStepResult;
 use gamestream_protocol::xml::{
     applist_xml, cancel_xml, error_xml, launch_xml, pair_xml, resume_xml, unpair_xml, ServerInfo,
     HDMI_BOX_ART_PNG,
 };
-use gamestream_protocol::{codec_support, SUPPORTED_DISPLAY_MODES};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, Notify};
@@ -384,7 +384,8 @@ async fn dispatch_nvhttp(
     match req.path.as_str() {
         "/serverinfo" => {
             let current_game = state.sessions.lock().await.current_game_id();
-            let hevc = state.config.video.enable_h265;
+            let caps = state.effective_rtsp_capabilities();
+            let hevc = caps.hevc_supported;
             let codec_mask = if hevc {
                 codec_support::H264 | codec_support::HEVC
             } else {
@@ -401,7 +402,7 @@ async fn dispatch_nvhttp(
                 hevc_enabled: hevc,
                 paired: paired_client.is_some(),
                 current_game,
-                display_modes: SUPPORTED_DISPLAY_MODES.to_vec(),
+                display_modes: state.effective_display_modes(),
             };
             HttpResponse::xml(info.to_xml())
         }
@@ -696,6 +697,35 @@ async fn dispatch_management(req: HttpRequest, state: &Arc<ServerState>) -> Http
                 HttpResponse::json(200, "OK", r#"{"ok":true}"#.into())
             } else {
                 HttpResponse::json(400, "Bad Request", r#"{"error":"missing pin"}"#.into())
+            }
+        }
+        ("POST", "/api/video/idr") => {
+            let queued = state.request_video_idr().await;
+            HttpResponse::json(
+                200,
+                "OK",
+                serde_json::json!({ "queued": queued }).to_string(),
+            )
+        }
+        ("POST", "/api/video/bitrate") => {
+            let kbps = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|v| v.get("bitrate_kbps").and_then(|b| b.as_u64()))
+                .or_else(|| req.query.get("bitrate_kbps").and_then(|s| s.parse().ok()))
+                .and_then(|v| u32::try_from(v).ok());
+            if let Some(br) = kbps.filter(|v| (100..=200_000).contains(v)) {
+                let queued = state.set_video_bitrate_kbps(br).await;
+                HttpResponse::json(
+                    200,
+                    "OK",
+                    serde_json::json!({ "queued": queued, "bitrate_kbps": br }).to_string(),
+                )
+            } else {
+                HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    r#"{"error":"invalid or missing bitrate_kbps (100..=200000)"}"#.into(),
+                )
             }
         }
         ("POST", "/api/session/terminate") => {

@@ -13,15 +13,20 @@ pub mod tls;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+#[cfg(feature = "backend-rv1106")]
+use backend_rv1106::Rv1106VideoSource;
 use backend_test::{
     AudioTestMode, FileVideoSource, LogInputSink, SyntheticAudioSource, SyntheticVideoSource,
 };
 use gamestream_protocol::crypto::ServerIdentity;
 use gamestream_protocol::mdns::MdnsServiceInfo;
 use gamestream_protocol::pairing::{PairedClientStore, PairingEngine};
+use gamestream_protocol::rtsp::HostRtspCapabilities;
+use gamestream_protocol::{DisplayMode, SUPPORTED_DISPLAY_MODES};
 use input_core::InputSink;
 use media_core::{AudioSource, PassthroughVideoEncoder, VideoConfig, VideoEncoder, VideoSource};
 use tokio::net::{TcpListener, UdpSocket};
@@ -35,7 +40,7 @@ pub use metrics::{MetricsSnapshot, RuntimeMetrics};
 pub use nvhttp::PinBroker;
 pub use session::{ActiveSession, SessionManager, SessionPhase, SessionStatusSummary};
 
-use crate::pipeline::{spawn_streaming_pipeline, RunningPipeline};
+use crate::pipeline::{activate_streaming_pipeline, prepare_video_producer, RunningPipeline};
 
 /// Actual bound ports (supports port `0` ephemeral binding in integration tests).
 #[derive(Debug, Clone, Copy)]
@@ -52,12 +57,139 @@ pub struct BoundPorts {
 /// Pluggable factory producing media/input backends when a streaming session starts.
 pub trait BackendFactory: Send + Sync {
     fn create_video_source(&self, config: &ServerConfig) -> Result<Box<dyn VideoSource>, String>;
+    /// Create a video source wired to a shared cancellation flag (used to abort startup/recovery).
+    fn create_video_source_cancellable(
+        &self,
+        config: &ServerConfig,
+        _cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn VideoSource>, String> {
+        self.create_video_source(config)
+    }
     fn create_video_encoder(&self, config: &ServerConfig) -> Result<Box<dyn VideoEncoder>, String>;
     fn create_audio_source(
         &self,
         config: &ServerConfig,
     ) -> Result<Option<Box<dyn AudioSource>>, String>;
     fn input_sink(&self) -> Arc<dyn InputSink>;
+}
+
+/// Production backend factory supporting `"rv1106"`, `"test-file"`, and `"test-synthetic"`.
+///
+/// Crucially, when `video.source = "rv1106"`, hardware initialization failures return an explicit
+/// error and NEVER silently fall back to synthetic/test video.
+pub struct StreamBackendFactory {
+    input_sink: Arc<dyn InputSink>,
+    paced: bool,
+}
+
+impl Default for StreamBackendFactory {
+    fn default() -> Self {
+        Self::new(Arc::new(LogInputSink::new()))
+    }
+}
+
+impl StreamBackendFactory {
+    pub fn new(input_sink: Arc<dyn InputSink>) -> Self {
+        Self {
+            input_sink,
+            paced: true,
+        }
+    }
+
+    pub fn with_pacing(mut self, paced: bool) -> Self {
+        self.paced = paced;
+        self
+    }
+}
+
+impl BackendFactory for StreamBackendFactory {
+    fn create_video_source(&self, config: &ServerConfig) -> Result<Box<dyn VideoSource>, String> {
+        self.create_video_source_cancellable(config, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn create_video_source_cancellable(
+        &self,
+        config: &ServerConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn VideoSource>, String> {
+        let vcfg = VideoConfig {
+            width: config.video.width,
+            height: config.video.height,
+            fps: config.video.fps,
+            bitrate_kbps: config.video.bitrate_kbps,
+            codec: config.video.codec,
+            intra_refresh: false,
+        };
+        match config.video.source.as_str() {
+            "rv1106" => {
+                #[cfg(feature = "backend-rv1106")]
+                {
+                    #[cfg(unix)]
+                    let src = Rv1106VideoSource::new(config.rv1106.clone())
+                        .map_err(|e| format!("RV1106 video source unavailable: {e}"))?
+                        .with_cancel_flag(cancel);
+                    #[cfg(not(unix))]
+                    let src = {
+                        let _ = cancel;
+                        Rv1106VideoSource::new(config.rv1106.clone())
+                            .map_err(|e| format!("RV1106 video source unavailable: {e}"))?
+                    };
+                    Ok(Box::new(src))
+                }
+                #[cfg(not(feature = "backend-rv1106"))]
+                {
+                    let _ = cancel;
+                    Err("video.source = \"rv1106\" requested, but server was built without the `backend-rv1106` feature".into())
+                }
+            }
+            "test-file" => {
+                let path = config.video.file_path.as_ref().ok_or_else(|| {
+                    "video.source = \"test-file\" requires video.file_path".to_string()
+                })?;
+                let src = FileVideoSource::from_file(path, vcfg)
+                    .map_err(|e| e.to_string())?
+                    .with_pacing(self.paced);
+                Ok(Box::new(src))
+            }
+            "test-synthetic" => {
+                let src = SyntheticVideoSource::new(vcfg).with_pacing(self.paced);
+                Ok(Box::new(src))
+            }
+            other => Err(format!(
+                "unsupported video.source `{other}` (expected \"rv1106\", \"test-file\", or \"test-synthetic\")"
+            )),
+        }
+    }
+
+    fn create_video_encoder(&self, config: &ServerConfig) -> Result<Box<dyn VideoEncoder>, String> {
+        match config.video.encoder.as_str() {
+            "passthrough" | "rv1106" => Ok(Box::new(PassthroughVideoEncoder::new())),
+            other => Err(format!(
+                "unsupported video.encoder `{other}` (expected \"passthrough\" or \"rv1106\")"
+            )),
+        }
+    }
+
+    fn create_audio_source(
+        &self,
+        config: &ServerConfig,
+    ) -> Result<Option<Box<dyn AudioSource>>, String> {
+        if !config.audio.enabled {
+            return Ok(None);
+        }
+        let mode = match config.audio.source.as_str() {
+            "test-sine" => AudioTestMode::PcmSine { freq_hz: 440 },
+            "unavailable" | "rv1106" => AudioTestMode::Unavailable,
+            _ => AudioTestMode::OpusPassthroughSilence,
+        };
+        Ok(Some(Box::new(
+            SyntheticAudioSource::new(mode).with_pacing(false),
+        )))
+    }
+
+    fn input_sink(&self) -> Arc<dyn InputSink> {
+        self.input_sink.clone()
+    }
 }
 
 /// Default test/development backend factory using `backend-test` (no hardware required).
@@ -168,30 +300,181 @@ pub struct ServerState {
     video_sock: Arc<UdpSocket>,
     audio_sock: Arc<UdpSocket>,
     control_sock: Arc<UdpSocket>,
-    running_pipeline: Mutex<Option<RunningPipeline>>,
+    running_pipeline: Arc<Mutex<Option<RunningPipeline>>>,
+    pipeline_op_lock: Mutex<()>,
+    next_pipeline_gen: AtomicU64,
+    active_cancel: StdMutex<Option<Arc<AtomicBool>>>,
+    shutting_down: AtomicBool,
 }
 
 impl ServerState {
+    /// Single source of truth for advertised H.265 and resolution/FPS capabilities across
+    /// `/serverinfo` XML and RTSP `DESCRIBE`/`ANNOUNCE`.
+    pub fn effective_rtsp_capabilities(&self) -> HostRtspCapabilities {
+        #[cfg(feature = "backend-rv1106")]
+        let hevc_ok = if self.config.video.source == "rv1106" {
+            self.config.video.enable_h265 || self.config.rv1106.enable_h265
+        } else {
+            self.config.video.enable_h265
+        };
+        #[cfg(not(feature = "backend-rv1106"))]
+        let hevc_ok = self.config.video.enable_h265;
+
+        let max_width = self.config.video.width.clamp(1280, 1920);
+        let max_height = self.config.video.height.clamp(720, 1080);
+        let max_fps = self.config.video.fps.clamp(30, 60);
+
+        HostRtspCapabilities {
+            max_width,
+            max_height,
+            max_fps,
+            max_bitrate_kbps: self
+                .config
+                .video
+                .bitrate_kbps
+                .clamp(100, 200_000)
+                .max(20_000),
+            hevc_supported: hevc_ok,
+            audio_enabled: self.config.audio.enabled,
+            fec_percentage: self.config.video.fec_percentage,
+            ..Default::default()
+        }
+    }
+
+    /// Supported display modes filtered to the host's configured maximum resolution and FPS.
+    pub fn effective_display_modes(&self) -> Vec<DisplayMode> {
+        let caps = self.effective_rtsp_capabilities();
+        let filtered: Vec<DisplayMode> = SUPPORTED_DISPLAY_MODES
+            .iter()
+            .copied()
+            .filter(|m| {
+                m.width <= caps.max_width
+                    && m.height <= caps.max_height
+                    && m.refresh_rate <= caps.max_fps
+            })
+            .collect();
+        if filtered.is_empty() {
+            vec![DisplayMode {
+                width: caps.max_width,
+                height: caps.max_height,
+                refresh_rate: caps.max_fps,
+            }]
+        } else {
+            filtered
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Signal any in-progress startup, capture, or recovery immediately (without awaiting locks).
+    fn signal_active_cancel(&self) {
+        if let Ok(guard) = self.active_cancel.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    async fn is_session_current(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .active()
+            .is_some_and(|s| s.session_id == session_id)
+    }
+
     pub async fn start_pipeline(&self, session: ActiveSession) -> Result<(), String> {
-        self.stop_active_pipeline().await;
-        let video_src = self.backend_factory.create_video_source(&self.config)?;
+        // H4: Check shutdown and session currency BEFORE cancelling or stopping any active pipeline
+        // so a stale PLAY request can never disturb a replacement session.
+        if self.is_shutting_down() {
+            return Err("server is shutting down".into());
+        }
+        if !self.is_session_current(&session.session_id).await {
+            return Err("session was cancelled or superseded before pipeline startup".into());
+        }
+
+        // Cancel any prior active/configuring pipeline if this session is legitimately taking over
+        let _op_guard = self.pipeline_op_lock.lock().await;
+        if self.is_shutting_down() {
+            return Err("server is shutting down".into());
+        }
+        if !self.is_session_current(&session.session_id).await {
+            return Err("session was cancelled or superseded before pipeline startup".into());
+        }
+
+        self.signal_active_cancel();
+        self.stop_active_pipeline_unlocked().await;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut guard) = self.active_cancel.lock() {
+            *guard = Some(cancel_flag.clone());
+        }
+
+        let video_src = self
+            .backend_factory
+            .create_video_source_cancellable(&self.config, cancel_flag.clone())?;
         let video_enc = self.backend_factory.create_video_encoder(&self.config)?;
-        let audio_src = self.backend_factory.create_audio_source(&self.config)?;
+        let mut audio_src = self.backend_factory.create_audio_source(&self.config)?;
         let sink = self.backend_factory.input_sink();
 
-        let running = spawn_streaming_pipeline(
+        let negotiated = session.negotiated.clone().unwrap_or_default();
+        let vcfg = VideoConfig {
+            width: negotiated.width,
+            height: negotiated.height,
+            fps: negotiated.fps,
+            bitrate_kbps: negotiated.bitrate_kbps,
+            codec: negotiated.codec,
+            intra_refresh: false,
+        };
+        let acfg = media_core::AudioConfig {
+            frame_duration_ms: negotiated.audio_packet_duration_ms,
+            ..Default::default()
+        };
+
+        if let Some(asrc) = audio_src.as_mut() {
+            if let Err(e) = asrc.configure(&acfg) {
+                warn!(error = %e, "audio source configure failed; falling back to silence");
+                audio_src = None;
+            }
+        }
+
+        let generation = self.next_pipeline_gen.fetch_add(1, Ordering::Relaxed) + 1;
+
+        // M7 & H5: Configure AND run capture on ONE dedicated long-lived OS thread wired to `cancel_flag`.
+        let prepared = prepare_video_producer(
+            generation,
+            session.session_id.clone(),
+            vcfg,
+            video_src,
+            video_enc,
+            cancel_flag,
+            self.metrics.clone(),
+            self.sessions.clone(),
+            self.running_pipeline.clone(),
+            self.config.video.max_queue_frames,
+        )
+        .await?;
+
+        // Re-verify server liveness and session currency AFTER configure completes
+        if self.is_shutting_down() || !self.is_session_current(&session.session_id).await {
+            prepared.abort().await;
+            return Err("session was cancelled or superseded during pipeline startup".into());
+        }
+
+        let running = activate_streaming_pipeline(
             session,
+            prepared,
             self.video_sock.clone(),
             self.audio_sock.clone(),
             self.control_sock.clone(),
-            video_src,
-            video_enc,
             audio_src,
             sink,
             self.metrics.clone(),
             self.sessions.clone(),
+            self.running_pipeline.clone(),
             Duration::from_secs(self.config.session_timeout_secs),
-            self.config.video.max_queue_frames,
             self.config.audio.fec_enabled,
             self.config.test_faults,
         )?;
@@ -200,11 +483,45 @@ impl ServerState {
     }
 
     pub async fn stop_active_pipeline(&self) {
-        if let Some(p) = self.running_pipeline.lock().await.take() {
+        // H5: Signal cancellation BEFORE waiting for `pipeline_op_lock` so an in-progress
+        // configure/backoff unblocks immediately instead of stalling shutdown.
+        self.signal_active_cancel();
+        let _op_guard = self.pipeline_op_lock.lock().await;
+        self.stop_active_pipeline_unlocked().await;
+    }
+
+    async fn stop_active_pipeline_unlocked(&self) {
+        // H3: Take the pipeline and DROP the MutexGuard BEFORE awaiting `p.stop()` so tasks
+        // exiting concurrently can never deadlock against `self.running_pipeline`.
+        let pipeline = {
+            let mut guard = self.running_pipeline.lock().await;
+            guard.take()
+        };
+        if let Some(p) = pipeline {
             p.stop().await;
         } else {
-            // Even if pipeline wasn't running, enforce neutral input safety reset
             let _ = self.backend_factory.input_sink().reset_all();
+        }
+    }
+
+    /// Forward an IDR request to the active streaming pipeline, if any.
+    pub async fn request_video_idr(&self) -> bool {
+        let guard = self.running_pipeline.lock().await;
+        if let Some(p) = guard.as_ref() {
+            p.request_idr();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Dynamically adjust target video bitrate (kbps) on the active streaming pipeline, if any.
+    pub async fn set_video_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
+        let guard = self.running_pipeline.lock().await;
+        if let Some(p) = guard.as_ref() {
+            p.set_bitrate_kbps(bitrate_kbps)
+        } else {
+            false
         }
     }
 }
@@ -232,6 +549,8 @@ impl ServerHandle {
     }
 
     pub async fn shutdown(self) {
+        self.state.shutting_down.store(true, Ordering::Release);
+        self.state.signal_active_cancel();
         let _ = self.shutdown_tx.send(true);
         self.state.stop_active_pipeline().await;
         for t in self.tasks {
@@ -290,9 +609,14 @@ pub async fn start_server(
 
     let mgmt_listener = match config.management_port {
         Some(port) => Some(
-            TcpListener::bind(SocketAddr::new(bind_ip, port))
+            TcpListener::bind(SocketAddr::new(config.management_bind_addr, port))
                 .await
-                .map_err(|e| format!("bind management HTTP port {port}: {e}"))?,
+                .map_err(|e| {
+                    format!(
+                        "bind management HTTP API {}:{port}: {e}",
+                        config.management_bind_addr
+                    )
+                })?,
         ),
         None => None,
     };
@@ -334,7 +658,11 @@ pub async fn start_server(
         video_sock,
         audio_sock,
         control_sock,
-        running_pipeline: Mutex::new(None),
+        running_pipeline: Arc::new(Mutex::new(None)),
+        pipeline_op_lock: Mutex::new(()),
+        next_pipeline_gen: AtomicU64::new(0),
+        active_cancel: StdMutex::new(None),
+        shutting_down: AtomicBool::new(false),
     });
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

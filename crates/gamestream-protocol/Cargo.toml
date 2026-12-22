@@ -2,6 +2,8 @@
 name = "gamestream-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 description = "Clean-room Rust implementation of Moonlight/Sunshine compatible GameStream wire protocols"
 
@@ -10,7 +12,6 @@ aes = { workspace = true }
 aes-gcm = { workspace = true }
 bytes = { workspace = true }
 cbc = { workspace = true }
-crc32fast = { workspace = true }
 hex = { workspace = true }
 input-core = { workspace = true }
 media-core = { workspace = true }
@@ -19,9 +20,6 @@ rand = { workspace = true }
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha1 = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
-uuid = { workspace = true }
 x509-parser = { workspace = true }

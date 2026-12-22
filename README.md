@@ -1,8 +1,8 @@
-# GameStream Embedded Server (`streamd`)
+# GameStream Embedded Server (`streamd` + `stream-capture`)
 
-面向嵌入式设备（目标平台：**Luckfox PicoKVM Base / Rockchip RV1106G3 / 256MB DDR3L / Buildroot Linux**）的轻量级 Rust GameStream 服务端，面向 **Moonlight** 客户端与 Nintendo Switch 2 等游戏主机远程串流场景。
+面向嵌入式设备（目标平台：**Luckfox PicoKVM Base / Rockchip RV1106G3 / ARMv7-A Cortex-A7 / 256MB DDR3L / Buildroot Linux**）的轻量级原生 HDMI GameStream 服务端，面向 **Moonlight** 客户端与 Nintendo Switch 2 等主机低延迟串流场景。
 
-> **当前状态**：协议层、会话管理、RTSP/SDP、视频/音频 RTP + RS-FEC + AES-GCM/CBC、纯 Rust ENet 控制通道、测试后端、TOML/CLI 与可观测性均已完成并通过本地自动化测试；**真实 Moonlight 客户端实机验证**与 **RV1106 / USB Gadget 硬件后端**状态请见 [docs/verification-status.md](docs/verification-status.md)。
+> **架构与当前状态**：正式采用 **双进程原生硬件架构**（静态 ARMv7 musl `streamd` + 原生 uClibc RKMPI `stream-capture`，通过本地二进制 Unix Domain Socket 通信，原始视频帧全程走 DMA-BUF 零拷贝直通 VENC，不依赖原厂 `kvm_app`/`kvm_video`）。CI、Rust workspace、原生 C 采集进程（已链接真实 Luckfox RV1106 SDK）、部署包构建及模拟子进程自动化测试均已完成；实机硬件与 Moonlight 客户端验证状态详见 [docs/verification-status.md](docs/verification-status.md) 与 [docs/hardware-validation.md](docs/hardware-validation.md)。
 
 ## 工程结构
 
@@ -11,64 +11,72 @@ crates/
   gamestream-protocol/   # 纯协议层：RSA-2048/X.509、配对、XML、mDNS、RTSP/SDP、RTP/FEC、ENet、控制/输入
   media-core/            # 硬件无关音视频 trait、H.264/H.265 Annex-B 解析器、有界低延迟队列
   input-core/            # 硬件无关统一手柄状态、InputSink trait 与强制断线复位接口
-  gamestream-server/     # nvhttp/mTLS、RTSP 服务、单客户端会话管理、串流管线、指标、预留管理 API
+  gamestream-server/     # nvhttp/mTLS、RTSP 服务、单客户端会话、串流管线、StreamBackendFactory、指标与管理 API
+  backend-rv1106/        # RV1106 双进程正式后端：二进制 IPC v1、子进程生命周期监督与指数退避崩溃恢复
   backend-test/          # 通用开发测试后端：循环 H.264/H.265 文件/合成源、测试音频、日志/断言输入、故障注入
-  backend-rv1106/        # feature-gated RV1106 RKMPI 硬件后端接口边界（等待硬件/SDK）
-  backend-usb-gadget/    # feature-gated Linux USB Gadget / Switch HID 输入边界（等待硬件）
-  streamd/               # 独立命令行守护进程（TOML 配置 + CLI + stdin 交互）
+  backend-usb-gadget/    # feature-gated Linux USB Gadget / Switch HID 输入边界（待实机阶段）
+  streamd/               # 独立命令行守护进程（TOML + CLI + 单核 Cortex-A7 Tokio 运行时优化）
+native/
+  rv1106-capture/        # 独立 MIT/Apache-2.0 原生 C 采集进程：V4L2 MPLANE+DMABUF、RKMPI VENC、RGA 硬件缩放、诊断 CLI
+deploy/
+  picokvm/               # 板端 BusyBox 脚本与生产配置（streamd.toml, probe/takeover/start/stop/restore.sh）
+  streamd.example.toml   # 完整配置示例
+  S99streamd             # Buildroot SysVinit 启动脚本（无 systemd 依赖）
+scripts/
+  prepare-luckfox-sdk.sh # 外部缓存拉取固定版本 Luckfox RV1106 SDK（工具链 + RKMPI/MPP/RGA/libdrm）
+  cross-build-armv7.sh   # ARMv7 musl（静态）/ GNU 交叉编译 + ELF/ABI 校验
+  build-package.sh       # 构建并校验完整 dist/gamestream-picokvm-armv7.tar.gz 部署包
+  probe-board.sh         # 远程只读硬件/服务/watchdog 探测
+  deploy.sh              # 预检空间与动态库，通过 scp -O 部署并校验 SHA256SUMS
+  takeover.sh            # 安全可逆地释放原厂 kvm_app/kvm_video（保护 /dev/watchdog）
+  test-hdmi.sh           # 远端独立抓流 + 下载 + 本机 ffprobe/ffmpeg 解码验证
+  start.sh / logs.sh / stop.sh / restore.sh
+  e2e-board-validate.sh  # 一键探测 -> 部署 -> 接管 -> 硬件抓流验证 -> 自动恢复原厂
 docs/
+  rv1106-architecture.md # RV1106 双进程、DMA-BUF、VENC 与二进制 IPC 架构
+  rv1106-sdk.md          # 外部 Luckfox SDK、交叉编译与 ABI 校验指南
+  picokvm-deployment.md  # 原厂服务接管/恢复、Watchdog 安全机制与部署脚本指南
+  hardware-validation.md # 实机验证清单与最短实机验证步骤
   compatibility-matrix.md
   architecture.md
   cross-compile.md
   verification-status.md
-deploy/
-  streamd.example.toml
-  S99streamd             # Buildroot SysVinit 启动脚本（无 systemd 依赖）
-scripts/
-  generate-fixtures.sh   # 可选 FFmpeg 测试码流生成脚本（非运行依赖）
-  cross-build-armv7.sh   # ARMv7 Linux 交叉编译脚本
 ```
 
-## 快速开始（通用开发环境测试）
+## 快速开始
 
-### 1. 运行测试
+### 1. 本机测试（含 IPC 协议、模拟采集进程与原生 C 单元测试）
 
 ```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+make -C native/rv1106-capture host-test
 ```
 
-### 2. 启动测试服务端
+### 2. 构建 PicoKVM 完整 ARMv7 部署包（Linux / WSL2）
 
 ```bash
-# 查看默认 TOML 配置
-cargo run -p streamd -- --print-default-config
-
-# 使用合成测试源启动（或通过 --video-file 指定 FFmpeg 生成的真实 Annex-B .h264 文件）
-cargo run -p streamd -- --hostname PicoKVM-Dev --data-dir ./data --mgmt-port 47991
+export LUCKFOX_SDK_PATH="$HOME/cache/luckfox-pico"
+bash scripts/prepare-luckfox-sdk.sh
+bash scripts/build-package.sh
+# 产出：dist/gamestream-picokvm-armv7.tar.gz
 ```
 
-当 Moonlight 客户端发起配对并在界面显示 4 位 PIN 后，在 `streamd` 标准输入中键入：
-
-```text
-pin 1234
-```
-
-或调用预留管理 API：
+### 3. 开发板一键硬件验证（连接 PicoKVM 后）
 
 ```bash
-curl -X POST http://127.0.0.1:47991/api/pin -H "Content-Type: application/json" -d '{"pin":"1234"}'
-```
-
-### 3. 生成真实 H.264/H.265 测试码流用于 Moonlight 画面实测
-
-```bash
-./scripts/generate-fixtures.sh
-cargo run --release -p streamd -- --video-file tests/fixtures/test_720p60.h264
+export KVM_HOST="192.168.1.50"
+bash scripts/e2e-board-validate.sh h264 10
 ```
 
 ## 文档索引
 
+- [RV1106 双进程原生硬件架构与 IPC 设计](docs/rv1106-architecture.md)
+- [Luckfox RV1106 SDK 与交叉编译指南](docs/rv1106-sdk.md)
+- [PicoKVM 部署与原厂服务安全接管/恢复指南](docs/picokvm-deployment.md)
+- [PicoKVM 实机验证清单与最短步骤](docs/hardware-validation.md)
+- [实现状态与验证分层记录](docs/verification-status.md)
 - [参考项目调研与兼容性矩阵](docs/compatibility-matrix.md)
-- [架构设计与背压/性能预算](docs/architecture.md)
-- [ARMv7 Linux 交叉编译与 Buildroot 部署](docs/cross-compile.md)
-- [实现状态与真实 Moonlight / 硬件验证记录](docs/verification-status.md)
+- [通用协议架构与性能预算](docs/architecture.md)
+- [ARMv7 Linux 交叉编译说明](docs/cross-compile.md)

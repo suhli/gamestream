@@ -1,0 +1,67 @@
+# Production configuration for Luckfox PicoKVM Base (Rockchip RV1106G3)
+# Default install directory on board: /userdata/gamestream
+
+hostname = "PicoKVM-GameStream"
+bind_addr = "0.0.0.0"
+# advertise_ip = "192.168.1.50"   # Optional: auto-detected if omitted
+mac_address = "02:00:00:11:06:01"
+
+http_port = 47989
+https_port = 47984
+rtsp_port = 48010
+video_port = 47998
+control_port = 47999
+audio_port = 48000
+# management_bind_addr = "127.0.0.1" # Loopback-only bind for optional local JSON management API
+# management_port = 47991         # Optional local JSON management API (disabled by default; tunnel via SSH)
+
+mdns_enabled = true
+data_dir = "/userdata/gamestream/data"
+pairing_timeout_secs = 60
+session_timeout_secs = 15
+
+[video]
+source = "rv1106"
+encoder = "passthrough"
+codec = "h264"
+enable_h265 = false
+width = 1920
+height = 1080
+fps = 60
+bitrate_kbps = 15000
+fec_percentage = 20
+max_queue_frames = 2
+
+[rv1106]
+capture_binary = "./stream-capture"
+video_device = "/dev/video0"
+subdev_device = "/dev/v4l-subdev2"
+hdmi_status_file = "/sys/kernel/debug/4-0050/hdmirx/status"
+capture_buffers = 3
+encoder_buffers = 3
+gop = 60
+low_latency = true
+rc_mode = "cbr"
+allow_hw_scale = false
+venc_channel = 0
+enable_h265 = false
+max_restart_attempts = 5
+restart_base_backoff_ms = 250
+restart_max_backoff_ms = 4000
+ipc_timeout_ms = 2000
+frame_read_timeout_ms = 500
+
+[audio]
+enabled = true
+source = "test-silence"
+fec_enabled = true
+max_queue_packets = 8
+
+[input]
+sink = "log"
+nintendo_button_layout = true
+
+[observability]
+log_level = "info"
+# High-frequency statistics logging disabled by default on single-core Cortex-A7
+stats_log_interval_secs = 0

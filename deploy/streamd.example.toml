@@ -1,4 +1,4 @@
-# Example configuration for streamd (GameStream server for PicoKVM / desktop testing)
+# Example configuration for streamd (GameStream server for Luckfox PicoKVM / desktop testing)
 
 hostname = "PicoKVM-GameStream"
 bind_addr = "0.0.0.0"
@@ -11,7 +11,7 @@ rtsp_port = 48010
 video_port = 47998
 control_port = 47999
 audio_port = 48000
-# management_port = 47991         # Reserved lightweight JSON management API (disabled by default)
+# management_port = 47991         # Optional lightweight JSON management API (disabled by default)
 
 mdns_enabled = true
 data_dir = "./data"
@@ -19,22 +19,41 @@ pairing_timeout_secs = 60
 session_timeout_secs = 15
 
 [video]
-# "test-synthetic", "test-file", or "rv1106" (future hardware)
-source = "test-synthetic"
+# "rv1106" (PicoKVM native HDMI + RKMPI VENC), "test-file", or "test-synthetic"
+source = "rv1106"
 encoder = "passthrough"
 # file_path = "tests/fixtures/sample_720p60.h264"
 codec = "h264"
 enable_h265 = false
-width = 1280
-height = 720
+width = 1920
+height = 1080
 fps = 60
-bitrate_kbps = 10000
+bitrate_kbps = 15000
 fec_percentage = 20
-max_queue_frames = 3
+max_queue_frames = 2
+
+[rv1106]
+capture_binary = "./stream-capture"
+video_device = "/dev/video0"
+subdev_device = "/dev/v4l-subdev2"
+hdmi_status_file = "/sys/kernel/debug/4-0050/hdmirx/status"
+capture_buffers = 3
+encoder_buffers = 3
+gop = 60
+low_latency = true
+rc_mode = "cbr"
+allow_hw_scale = false
+venc_channel = 0
+enable_h265 = false
+max_restart_attempts = 5
+restart_base_backoff_ms = 250
+restart_max_backoff_ms = 4000
+ipc_timeout_ms = 2000
+frame_read_timeout_ms = 500
 
 [audio]
 enabled = true
-# "test-silence", "test-sine", "unavailable", or "rv1106"
+# "test-silence", "test-sine", "unavailable", or "rv1106" (future ALSA)
 source = "test-silence"
 fec_enabled = true
 max_queue_packets = 8
