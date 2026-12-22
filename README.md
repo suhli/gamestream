@@ -72,6 +72,7 @@ bash scripts/e2e-board-validate.sh h264 10
 
 ## 文档索引
 
+- [PicoKVM 上板部署与手动测试操作手册](docs/manual-testing-guide.md)
 - [RV1106 双进程原生硬件架构与 IPC 设计](docs/rv1106-architecture.md)
 - [Luckfox RV1106 SDK 与交叉编译指南](docs/rv1106-sdk.md)
 - [PicoKVM 部署与原厂服务安全接管/恢复指南](docs/picokvm-deployment.md)
