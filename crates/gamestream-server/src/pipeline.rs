@@ -836,7 +836,7 @@ pub fn activate_streaming_pipeline(
                         let (replies, events) = match enet.handle_datagram(peer, &recv_buf[..len]) {
                             Ok(r) => r,
                             Err(e) => {
-                                debug!(%peer, error = %e, "ignoring malformed ENet datagram");
+                                warn!(%peer, error = %e, "ignoring malformed ENet datagram");
                                 continue;
                             }
                         };

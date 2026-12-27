@@ -89,20 +89,27 @@ trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 find_fd_holder_pids() {
     target="$1"
     for p in /proc/[0-9]*; do
-        pid="${p#/proc/}"
         [ -d "$p" ] || continue
         if [ ! -r "$p/fd" ] || [ ! -x "$p/fd" ]; then
             echo "ERROR: Cannot inspect $p/fd while checking holders of $target; refusing blind takeover." >&2
             return 2
         fi
-        for fd in "$p/fd/"*; do
-            [ -L "$fd" ] || continue
-            if [ "$(readlink "$fd" 2>/dev/null || true)" = "$target" ]; then
-                echo "$pid"
-                break
-            fi
-        done
     done
+    # Single-fork fd scan (critical on single-core RV1106 so watchdog handoff completes well within dw_wdt timeout)
+    ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v target="$target" '
+        /^\/proc\/[0-9]+\/fd:/ {
+            pid = $1
+            sub(/^\/proc\//, "", pid)
+            sub(/\/fd:$/, "", pid)
+            next
+        }
+        {
+            idx = index($0, " -> ")
+            if (idx > 0 && substr($0, idx + 4) == target && !seen[pid]++) {
+                print pid
+            }
+        }
+    '
     return 0
 }
 

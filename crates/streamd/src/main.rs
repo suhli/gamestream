@@ -9,11 +9,40 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
+use backend_test::LogInputSink;
+#[cfg(feature = "backend-usb-gadget")]
+use backend_usb_gadget::{UsbGadgetConfig, UsbGadgetInputSink, UsbGamepadProfile};
 use clap::Parser;
 use gamestream_server::{start_server, ServerConfig, StreamBackendFactory};
+use input_core::{GamepadState, InputError, InputSink};
 use media_core::VideoCodec;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Silent no-op input sink for headless testing (`input.sink = "noop"`).
+struct NoopInputSink;
+
+impl InputSink for NoopInputSink {
+    fn name(&self) -> &'static str {
+        "noop"
+    }
+
+    fn on_gamepad_connected(&self, _controller_index: u8) -> Result<(), InputError> {
+        Ok(())
+    }
+
+    fn on_gamepad_disconnected(&self, _controller_index: u8) -> Result<(), InputError> {
+        Ok(())
+    }
+
+    fn update_gamepad(&self, _state: &GamepadState) -> Result<(), InputError> {
+        Ok(())
+    }
+
+    fn reset_all(&self) -> Result<(), InputError> {
+        Ok(())
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,6 +90,14 @@ struct Cli {
     /// Override video source (`rv1106`, `test-file`, or `test-synthetic`).
     #[arg(long)]
     video_source: Option<String>,
+
+    /// Override input sink (`log`, `noop`, or `usb-gadget`).
+    #[arg(long)]
+    input_sink: Option<String>,
+
+    /// Override Linux USB HID gadget device path (e.g. `/run/gamestream/hidg-gamepad`).
+    #[arg(long)]
+    hid_device: Option<String>,
 
     /// Override path to the native RV1106 `stream-capture` binary.
     #[arg(long)]
@@ -161,6 +198,12 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     if let Some(src) = cli.video_source {
         cfg.video.source = src;
     }
+    if let Some(sink) = cli.input_sink {
+        cfg.input.sink = sink;
+    }
+    if let Some(dev) = cli.hid_device {
+        cfg.input.device_path = dev;
+    }
     if let Some(bin) = cli.capture_binary {
         #[cfg(feature = "backend-rv1106")]
         {
@@ -239,16 +282,45 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
             "RV1106 dual-process hardware backend selected"
         );
     }
-    if cfg.input.sink == "usb-gadget" {
-        warn!("USB Gadget hardware input sink is reserved for a later stage; falling back to log sink is not automatic unless configured");
-    }
+    let input_sink: Arc<dyn InputSink> = match cfg.input.sink.as_str() {
+        "log" => Arc::new(LogInputSink::new()),
+        "noop" => Arc::new(NoopInputSink),
+        "usb-gadget" => {
+            #[cfg(feature = "backend-usb-gadget")]
+            {
+                let usb_cfg = UsbGadgetConfig {
+                    profile: UsbGamepadProfile::SwitchHid,
+                    device_path: cfg.input.device_path.clone(),
+                    nintendo_button_layout: cfg.input.nintendo_button_layout,
+                };
+                let sink = UsbGadgetInputSink::new(usb_cfg).map_err(|e| {
+                    anyhow!(
+                        "failed to initialize usb-gadget input sink on `{}`: {e}",
+                        cfg.input.device_path
+                    )
+                })?;
+                Arc::new(sink)
+            }
+            #[cfg(not(feature = "backend-usb-gadget"))]
+            {
+                return Err(anyhow!(
+                    "input.sink = \"usb-gadget\" requested, but streamd was built without the `backend-usb-gadget` feature"
+                ));
+            }
+        }
+        other => {
+            return Err(anyhow!(
+                "unsupported input.sink `{other}` (expected \"log\", \"noop\", or \"usb-gadget\")"
+            ));
+        }
+    };
 
     // Register SIGTERM handler before start_server() (which may take ~1s on first-run RSA keygen)
     // so early SIGTERM shuts down cleanly instead of terminating with the default signal action.
     #[cfg(unix)]
     let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    let factory = Arc::new(StreamBackendFactory::default());
+    let factory = Arc::new(StreamBackendFactory::new(input_sink));
     let handle = start_server(cfg, factory).await.map_err(|e| anyhow!(e))?;
 
     info!(

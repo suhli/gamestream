@@ -60,8 +60,11 @@ fec_enabled = true
 max_queue_packets = 8
 
 [input]
-sink = "log"
-nintendo_button_layout = true
+sink = "usb-gadget"
+device_path = "/run/gamestream/hidg-gamepad"
+# Set false when Moonlight/VoidLink client already uses Nintendo A/B/X/Y button flags (e.g. profile=ns2);
+# set true only for Xbox-label clients where physical A<->B and X<->Y need host-side swapping.
+nintendo_button_layout = false
 
 [observability]
 log_level = "info"

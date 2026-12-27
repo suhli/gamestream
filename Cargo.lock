@@ -175,6 +175,7 @@ version = "0.1.0"
 dependencies = [
  "input-core",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -978,6 +979,7 @@ dependencies = [
  "backend-usb-gadget",
  "clap",
  "gamestream-server",
+ "input-core",
  "media-core",
  "serde_json",
  "tokio",

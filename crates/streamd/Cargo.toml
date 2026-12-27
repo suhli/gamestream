@@ -8,10 +8,10 @@ license.workspace = true
 description = "Lightweight embedded GameStream streaming daemon compatible with Moonlight"
 
 [features]
-default = ["backend-test", "backend-rv1106"]
+default = ["backend-test", "backend-rv1106", "backend-usb-gadget"]
 backend-test = []
 backend-rv1106 = ["dep:backend-rv1106", "gamestream-server/backend-rv1106"]
-backend-usb-gadget = ["dep:backend-usb-gadget"]
+backend-usb-gadget = ["dep:backend-usb-gadget", "backend-usb-gadget/linux-gadget"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -20,6 +20,7 @@ backend-test = { workspace = true }
 backend-usb-gadget = { workspace = true, optional = true }
 clap = { workspace = true }
 gamestream-server = { workspace = true, default-features = false }
+input-core = { workspace = true }
 media-core = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

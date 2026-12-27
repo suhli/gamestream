@@ -63,11 +63,11 @@ kvm_ssh "sh -eu" <<EOF
 mkdir -p '${REMOTE_STAGE}/unpacked'
 gzip -dc '${REMOTE_ARCHIVE}' | tar -xf - -C '${REMOTE_STAGE}/unpacked'
 cd '${REMOTE_STAGE}/unpacked'
-chmod 0755 streamd stream-capture probe.sh takeover.sh start.sh stop.sh restore.sh
+chmod 0755 streamd stream-capture probe.sh takeover.sh start.sh stop.sh restore.sh usb-gamepad.sh
 sha256sum -c SHA256SUMS
 
 mkdir -p '${KVM_DEPLOY_DIR}'
-for item in streamd stream-capture probe.sh takeover.sh start.sh stop.sh restore.sh README.md SHA256SUMS; do
+for item in streamd stream-capture probe.sh takeover.sh start.sh stop.sh restore.sh usb-gamepad.sh README.md SHA256SUMS; do
     cp -f "\$item" '${KVM_DEPLOY_DIR}/'"\$item.new"
     mv -f '${KVM_DEPLOY_DIR}/'"\$item.new" '${KVM_DEPLOY_DIR}/'"\$item"
 done
@@ -78,6 +78,7 @@ else
     cp -f streamd.toml '${KVM_DEPLOY_DIR}/streamd.toml.new'
     mv -f '${KVM_DEPLOY_DIR}/streamd.toml.new' '${KVM_DEPLOY_DIR}/streamd.toml'
 fi
+sync
 ls -lh '${KVM_DEPLOY_DIR}'
 EOF
 

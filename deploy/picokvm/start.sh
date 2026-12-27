@@ -13,19 +13,20 @@ fi
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 CONFIG="${1:-$SCRIPT_DIR/streamd.toml}"
 
-read_toml_rv1106_str() {
-    key="$1"
-    default_val="$2"
+read_toml_section_str() {
+    sec="$1"
+    key="$2"
+    default_val="$3"
     if [ -r "$CONFIG" ]; then
-        raw_line="$(awk -v k="$key" '
-            /^[ \t]*\[rv1106\][ \t]*(#.*)?$/ { in_sec=1; next }
+        raw_line="$(awk -v s="$sec" -v k="$key" '
+            $0 ~ "^[ \t]*\\[" s "\\][ \t]*(#.*)?$" { in_sec=1; next }
             /^[ \t]*\[/ { in_sec=0 }
             in_sec && $0 ~ "^[ \t]*" k "[ \t]*=" { print $0; exit }
         ' "$CONFIG" 2>/dev/null || true)"
         if [ -n "$raw_line" ]; then
             val="$(printf '%s\n' "$raw_line" | sed -n 's/^[ \t]*[^=]*=[ \t]*"\([^"\\]*\)"[ \t]*\(#.*\)\{0,1\}$/\1/p')"
             if [ -z "$val" ]; then
-                echo "ERROR: Unsupported TOML syntax for [rv1106].${key} in $CONFIG: $raw_line" >&2
+                echo "ERROR: Unsupported TOML syntax for [${sec}].${key} in $CONFIG: $raw_line" >&2
                 exit 1
             fi
             echo "$val"
@@ -35,8 +36,9 @@ read_toml_rv1106_str() {
     echo "$default_val"
 }
 
-VIDEO_DEV="${VIDEO_DEV:-$(read_toml_rv1106_str video_device /dev/video0)}"
-SUBDEV_DEV="${SUBDEV_DEV:-$(read_toml_rv1106_str subdev_device /dev/v4l-subdev2)}"
+VIDEO_DEV="${VIDEO_DEV:-$(read_toml_section_str rv1106 video_device /dev/video0)}"
+SUBDEV_DEV="${SUBDEV_DEV:-$(read_toml_section_str rv1106 subdev_device /dev/v4l-subdev2)}"
+INPUT_SINK="${INPUT_SINK:-$(read_toml_section_str input sink log)}"
 
 base="/run"
 [ -d "$base" ] || base="/var/run"
@@ -112,21 +114,34 @@ if [ -f "$PIDFILE" ]; then
     rm -f "$PIDFILE"
 fi
 
-# Verify BOTH configured video_device and subdev_device are currently free
+# Verify BOTH configured video_device and subdev_device are currently free (single-fork scan)
 for dev in "$VIDEO_DEV" "$SUBDEV_DEV"; do
-    for p in /proc/[0-9]*; do
-        [ -d "$p/fd" ] || continue
-        for fd in "$p/fd/"*; do
-            [ -L "$fd" ] || continue
-            if [ "$(readlink "$fd" 2>/dev/null || true)" = "$dev" ]; then
-                comm="$(cat "$p/comm" 2>/dev/null || echo unknown)"
-                echo "ERROR: $dev is currently held by PID ${p#/proc/} ($comm)." >&2
-                echo "Run $SCRIPT_DIR/takeover.sh first." >&2
-                exit 1
-            fi
-        done
-    done
+    holder_pid="$(ls -l /proc/[0-9]*/fd 2>/dev/null | awk -v target="$dev" '
+        /^\/proc\/[0-9]+\/fd:/ {
+            pid = $1
+            sub(/^\/proc\//, "", pid)
+            sub(/\/fd:$/, "", pid)
+            next
+        }
+        {
+            idx = index($0, " -> ")
+            if (idx > 0 && substr($0, idx + 4) == target) {
+                print pid
+                exit
+            }
+        }
+    ')"
+    if [ -n "$holder_pid" ]; then
+        comm="$(cat "/proc/${holder_pid}/comm" 2>/dev/null || echo unknown)"
+        echo "ERROR: $dev is currently held by PID ${holder_pid} ($comm)." >&2
+        echo "Run $SCRIPT_DIR/takeover.sh first." >&2
+        exit 1
+    fi
 done
+
+if [ "$INPUT_SINK" = "usb-gadget" ] && [ -x "$SCRIPT_DIR/usb-gamepad.sh" ]; then
+    "$SCRIPT_DIR/usb-gamepad.sh" enable
+fi
 
 mkdir -p "$SCRIPT_DIR/data"
 cd "$SCRIPT_DIR"

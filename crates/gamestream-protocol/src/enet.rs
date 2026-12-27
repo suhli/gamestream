@@ -524,12 +524,13 @@ impl EnetServer {
                     if let Some(peer) = &mut self.peer {
                         if peer.addr == from {
                             peer.last_received = Instant::now();
-                            if peer.mark_incoming_reliable_seq(channel_id, reliable_seq) {
-                                events.push(EnetEvent::Packet {
-                                    channel_id,
-                                    payload,
-                                });
-                            }
+                            // Unreliable packets carry the channel's last reliable sequence number
+                            // (constant across bursts of gamepad/input updates) and must NEVER be
+                            // filtered or recorded in `incoming_reliable_window`.
+                            events.push(EnetEvent::Packet {
+                                channel_id,
+                                payload,
+                            });
                         }
                     }
                 }
@@ -553,12 +554,12 @@ impl EnetServer {
                     if let Some(peer) = &mut self.peer {
                         if peer.addr == from {
                             peer.last_received = Instant::now();
-                            if peer.mark_incoming_reliable_seq(channel_id, reliable_seq) {
-                                events.push(EnetEvent::Packet {
-                                    channel_id,
-                                    payload,
-                                });
-                            }
+                            // Unsequenced packets carry a constant reliable_seq (typically 0 or last
+                            // reliable seq) and must NEVER be filtered by reliable seq tracking.
+                            events.push(EnetEvent::Packet {
+                                channel_id,
+                                payload,
+                            });
                         }
                     }
                 }
@@ -754,5 +755,73 @@ mod tests {
                 payload: full.to_vec(),
             }]
         );
+    }
+
+    #[test]
+    fn enet_delivers_burst_unreliable_and_unsequenced_without_reliable_seq_drops() {
+        let mut srv = EnetServer::new(Duration::from_secs(10));
+        let client: SocketAddr = "127.0.0.1:54323".parse().unwrap();
+
+        let conn_pkt = EnetServer::build_client_connect_datagram(0, 1);
+        srv.handle_datagram(client, &conn_pkt).unwrap();
+
+        // Simulate Moonlight gamepad burst: multiple SEND_UNSEQUENCED and SEND_UNRELIABLE
+        // packets carrying the SAME reliable_seq (0 or 1). None may be dropped as duplicates,
+        // and a subsequent SEND_RELIABLE with reliable_seq=1 must still be accepted.
+        let build_unseq = |unseq_group: u16, reliable_seq: u16, data: &[u8]| {
+            let mut pkt = BytesMut::with_capacity(12 + data.len());
+            pkt.put_u16(ENET_PROTOCOL_HEADER_FLAG_SENT_TIME);
+            pkt.put_u16(30);
+            pkt.put_u8(CMD_SEND_UNSEQUENCED | ENET_CMD_FLAG_UNSEQUENCED);
+            pkt.put_u8(1); // channel 1
+            pkt.put_u16(reliable_seq);
+            pkt.put_u16(unseq_group);
+            pkt.put_u16(data.len() as u16);
+            pkt.put_slice(data);
+            pkt.to_vec()
+        };
+        let build_unrel = |unrel_seq: u16, reliable_seq: u16, data: &[u8]| {
+            let mut pkt = BytesMut::with_capacity(12 + data.len());
+            pkt.put_u16(ENET_PROTOCOL_HEADER_FLAG_SENT_TIME);
+            pkt.put_u16(31);
+            pkt.put_u8(CMD_SEND_UNRELIABLE);
+            pkt.put_u8(1); // channel 1
+            pkt.put_u16(reliable_seq);
+            pkt.put_u16(unrel_seq);
+            pkt.put_u16(data.len() as u16);
+            pkt.put_slice(data);
+            pkt.to_vec()
+        };
+
+        let (_, ev1) = srv
+            .handle_datagram(client, &build_unseq(1, 0, b"stick-left"))
+            .unwrap();
+        let (_, ev2) = srv
+            .handle_datagram(client, &build_unseq(2, 0, b"stick-center"))
+            .unwrap();
+        let (_, ev3) = srv
+            .handle_datagram(client, &build_unrel(1, 1, b"btn-a-down"))
+            .unwrap();
+        let (_, ev4) = srv
+            .handle_datagram(client, &build_unrel(2, 1, b"btn-a-up"))
+            .unwrap();
+
+        assert_eq!(ev1.len(), 1);
+        assert_eq!(ev2.len(), 1);
+        assert_eq!(ev3.len(), 1);
+        assert_eq!(ev4.len(), 1);
+
+        // Reliable packet with seq=1 on channel 1 must NOT have been polluted by unreliable seq=1
+        let mut rel = BytesMut::with_capacity(16);
+        rel.put_u16(ENET_PROTOCOL_HEADER_FLAG_SENT_TIME);
+        rel.put_u16(32);
+        rel.put_u8(CMD_SEND_RELIABLE | ENET_CMD_FLAG_ACKNOWLEDGE);
+        rel.put_u8(1);
+        rel.put_u16(1);
+        rel.put_u16(4);
+        rel.put_slice(b"ping");
+        let (acks, ev5) = srv.handle_datagram(client, &rel).unwrap();
+        assert_eq!(acks.len(), 1);
+        assert_eq!(ev5.len(), 1);
     }
 }

@@ -20,8 +20,8 @@ require_kvm_host() {
 }
 
 build_ssh_args() {
-    SSH_ARGS=(-p "$KVM_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
-    SCP_ARGS=(-O -P "$KVM_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10)
+    SSH_ARGS=(-p "$KVM_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
+    SCP_ARGS=(-O -P "$KVM_PORT" -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3)
     if [ -n "$KVM_SSH_KEY" ]; then
         SSH_ARGS+=(-i "$KVM_SSH_KEY")
         SCP_ARGS+=(-i "$KVM_SSH_KEY")

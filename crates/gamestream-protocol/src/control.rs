@@ -68,6 +68,7 @@ pub struct ControlCodec {
     encryption_key: Option<[u8; 16]>,
     max_incoming_seq: Option<u32>,
     replay_window: u64,
+    last_gamepad_seq: Option<u32>,
     outgoing_seq: u32,
     active_gamepad_mask: u16,
 }
@@ -78,6 +79,7 @@ impl ControlCodec {
             encryption_key,
             max_incoming_seq: None,
             replay_window: 0,
+            last_gamepad_seq: None,
             outgoing_seq: 0,
             active_gamepad_mask: 0,
         }
@@ -127,6 +129,7 @@ impl ControlCodec {
 
     pub fn reset_gamepads(&mut self) {
         self.active_gamepad_mask = 0;
+        self.last_gamepad_seq = None;
     }
 
     /// Decode an incoming ENet control payload (decrypting AES-128-GCM if encrypted)
@@ -142,44 +145,49 @@ impl ControlCodec {
         }
 
         let first_u16 = u16::from_le_bytes([data[0], data[1]]);
-        let plaintext: Vec<u8> = if first_u16 == CTRL_ENCRYPTED_HEADER_TYPE {
-            let key = self.encryption_key.as_ref().ok_or_else(|| {
-                ProtocolError::Crypto("received encrypted control packet without key".into())
-            })?;
-            if data.len() < CTRL_ENCRYPTED_HEADER_LEN {
-                return Err(ProtocolError::MalformedPacket(
-                    "encrypted control packet truncated".into(),
+        let (plaintext, packet_seq): (Vec<u8>, Option<u32>) =
+            if first_u16 == CTRL_ENCRYPTED_HEADER_TYPE {
+                let key = self.encryption_key.as_ref().ok_or_else(|| {
+                    ProtocolError::Crypto("received encrypted control packet without key".into())
+                })?;
+                if data.len() < CTRL_ENCRYPTED_HEADER_LEN {
+                    return Err(ProtocolError::MalformedPacket(
+                        "encrypted control packet truncated".into(),
+                    ));
+                }
+                let declared_len = u16::from_le_bytes([data[2], data[3]]) as usize;
+                if 4 + declared_len > data.len() || declared_len < 20 {
+                    return Err(ProtocolError::MalformedPacket(
+                        "encrypted control packet invalid length".into(),
+                    ));
+                }
+                let seq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                if !self.check_replay_window(seq) {
+                    return Err(ProtocolError::ReplayDetected(seq));
+                }
+                let mut tag = [0u8; 16];
+                tag.copy_from_slice(&data[8..24]);
+                let ct = &data[24..4 + declared_len];
+                let iv = gcm_stream_iv(seq, b'C', b'C');
+                let pt = aes_128_gcm_decrypt(key, &iv, ct, &tag)?;
+                self.record_replay_window(seq);
+                (pt, Some(seq))
+            } else if self.encryption_key.is_some() {
+                return Err(ProtocolError::Crypto(
+                    "plaintext control packet rejected when SS_ENC_CONTROL_V2 is active".into(),
                 ));
-            }
-            let declared_len = u16::from_le_bytes([data[2], data[3]]) as usize;
-            if 4 + declared_len > data.len() || declared_len < 20 {
-                return Err(ProtocolError::MalformedPacket(
-                    "encrypted control packet invalid length".into(),
-                ));
-            }
-            let seq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-            if !self.check_replay_window(seq) {
-                return Err(ProtocolError::ReplayDetected(seq));
-            }
-            let mut tag = [0u8; 16];
-            tag.copy_from_slice(&data[8..24]);
-            let ct = &data[24..4 + declared_len];
-            let iv = gcm_stream_iv(seq, b'C', b'C');
-            let pt = aes_128_gcm_decrypt(key, &iv, ct, &tag)?;
-            self.record_replay_window(seq);
-            pt
-        } else if self.encryption_key.is_some() {
-            return Err(ProtocolError::Crypto(
-                "plaintext control packet rejected when SS_ENC_CONTROL_V2 is active".into(),
-            ));
-        } else {
-            data.to_vec()
-        };
+            } else {
+                (data.to_vec(), None)
+            };
 
-        self.parse_plaintext_control(&plaintext)
+        self.parse_plaintext_control(&plaintext, packet_seq)
     }
 
-    fn parse_plaintext_control(&mut self, pt: &[u8]) -> Result<Vec<ControlMessage>, ProtocolError> {
+    fn parse_plaintext_control(
+        &mut self,
+        pt: &[u8],
+        packet_seq: Option<u32>,
+    ) -> Result<Vec<ControlMessage>, ProtocolError> {
         if pt.len() < CTRL_PLAIN_HEADER_LEN {
             return Err(ProtocolError::MalformedPacket(
                 "plaintext control packet too short".into(),
@@ -223,7 +231,7 @@ impl ControlCodec {
                     last_good_frame,
                 }]
             }
-            ptype::INPUT_DATA => self.parse_input_payload(payload)?,
+            ptype::INPUT_DATA => self.parse_input_payload(payload, packet_seq)?,
             other => vec![ControlMessage::Unknown {
                 packet_type: other,
                 payload_len: payload.len(),
@@ -235,6 +243,7 @@ impl ControlCodec {
     fn parse_input_payload(
         &mut self,
         payload: &[u8],
+        packet_seq: Option<u32>,
     ) -> Result<Vec<ControlMessage>, ProtocolError> {
         if payload.len() < 8 {
             return Err(ProtocolError::MalformedPacket(
@@ -281,6 +290,17 @@ impl ControlCodec {
                 } else {
                     0
                 };
+
+                // Drop out-of-order stale gamepad packets arriving over unreliable UDP so an
+                // older stick-deflected packet can never overwrite a newer stick-centered release.
+                if let Some(seq) = packet_seq {
+                    if let Some(prev_seq) = self.last_gamepad_seq {
+                        if (seq.wrapping_sub(prev_seq) as i32) <= 0 {
+                            return Ok(Vec::new());
+                        }
+                    }
+                    self.last_gamepad_seq = Some(seq);
+                }
 
                 let mut events = Vec::new();
                 let prev_mask = self.active_gamepad_mask;

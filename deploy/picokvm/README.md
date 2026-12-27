@@ -4,11 +4,12 @@
 
 - `streamd`：静态 ARMv7 musl Rust GameStream 守护进程（零 glibc/uClibc 运行时依赖）
 - `stream-capture`：原生 ARMv7 uClibc C 采集与 RKMPI 硬件编码进程（直连 V4L2 MPLANE DMA-BUF 与 `librockit.so` / `librockchip_mpp.so.1` / `librga.so`）
-- `streamd.toml`：RV1106 生产默认配置（H.264 1080p60 15Mbps，低延迟有界队列）
+- `streamd.toml`：RV1106 生产默认配置（H.264/H.265 1080p60、HDMI 48kHz Opus 音频、USB HID 手柄）
 - `probe.sh`：只读硬件、设备占用、watchdog 风险与动态库探测脚本
 - `takeover.sh`：安全、可逆地释放原厂 `kvm_app`/`kvm_video`（仅优雅停止经身份校验的原厂主服务、不修改启动项；实际看门狗解除需在板端实测验证）
-- `start.sh` / `stop.sh`：启动与停止 `streamd`
-- `restore.sh`：停止 GameStream 并恢复原厂 PicoKVM 服务
+- `usb-gamepad.sh`：纯内存 ConfigFS 可逆切换脚本（将 OTG 设备切换为 Switch/Switch 2 兼容的 HORI Pokken USB HID 手柄并暴露 `/run/gamestream/hidg-gamepad`，`restore` 恢复原厂 `kvm` gadget）
+- `start.sh` / `stop.sh`：启动（自动调用 `usb-gamepad.sh enable`）与停止 `streamd`
+- `restore.sh`：停止 GameStream、恢复原厂 USB gadget 并重启原厂 PicoKVM 服务
 - `SHA256SUMS`：二进制与脚本校验和
 
 ## 板端最短验证流程

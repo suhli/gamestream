@@ -165,6 +165,11 @@ if [ -f "${RUNTIME_DIR}/streamd.pid" ] && [ -x "$SCRIPT_DIR/stop.sh" ]; then
     "$SCRIPT_DIR/stop.sh"
 fi
 
+# 2.25 Restore original vendor USB gadget if usb-gamepad.sh switched it at runtime
+if [ -f "${RUNTIME_DIR}/usb_gadget.state" ] && [ -x "$SCRIPT_DIR/usb-gamepad.sh" ]; then
+    "$SCRIPT_DIR/usb-gamepad.sh" restore
+fi
+
 # 2.5 Release handoff watchdog feeder (graceful SIGTERM only) right before starting vendor supervisor
 proc_start_time() {
     sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}' || true

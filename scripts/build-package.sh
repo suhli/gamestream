@@ -72,18 +72,20 @@ cp "${REPO_ROOT}/deploy/picokvm/takeover.sh"  "${STAGE_DIR}/takeover.sh"
 cp "${REPO_ROOT}/deploy/picokvm/start.sh"     "${STAGE_DIR}/start.sh"
 cp "${REPO_ROOT}/deploy/picokvm/stop.sh"      "${STAGE_DIR}/stop.sh"
 cp "${REPO_ROOT}/deploy/picokvm/restore.sh"   "${STAGE_DIR}/restore.sh"
+cp "${REPO_ROOT}/deploy/picokvm/usb-gamepad.sh" "${STAGE_DIR}/usb-gamepad.sh"
 cp "${REPO_ROOT}/deploy/picokvm/README.md"    "${STAGE_DIR}/README.md"
 
-for f in probe.sh takeover.sh start.sh stop.sh restore.sh streamd.toml README.md; do
+for f in probe.sh takeover.sh start.sh stop.sh restore.sh usb-gamepad.sh streamd.toml README.md; do
     sed -i 's/\r$//' "${STAGE_DIR}/${f}"
 done
 chmod 0755 "${STAGE_DIR}/streamd" "${STAGE_DIR}/stream-capture" \
            "${STAGE_DIR}/probe.sh" "${STAGE_DIR}/takeover.sh" \
-           "${STAGE_DIR}/start.sh" "${STAGE_DIR}/stop.sh" "${STAGE_DIR}/restore.sh"
+           "${STAGE_DIR}/start.sh" "${STAGE_DIR}/stop.sh" \
+           "${STAGE_DIR}/restore.sh" "${STAGE_DIR}/usb-gamepad.sh"
 
 (
     cd "${STAGE_DIR}"
-    sha256sum streamd stream-capture streamd.toml probe.sh takeover.sh start.sh stop.sh restore.sh README.md > SHA256SUMS
+    sha256sum streamd stream-capture streamd.toml probe.sh takeover.sh start.sh stop.sh restore.sh usb-gamepad.sh README.md > SHA256SUMS
 )
 
 tar -C "${STAGE_DIR}" -czf "${ARCHIVE}" .

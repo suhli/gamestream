@@ -101,6 +101,8 @@ pub struct AudioSettings {
 pub struct InputSettings {
     /// Backend selector: `"log"`, `"noop"`, `"usb-gadget"`.
     pub sink: String,
+    /// Linux USB HID gadget device path (used when `sink = "usb-gadget"`).
+    pub device_path: String,
     pub nintendo_button_layout: bool,
 }
 
@@ -177,6 +179,7 @@ impl Default for InputSettings {
     fn default() -> Self {
         Self {
             sink: "log".to_string(),
+            device_path: "/run/gamestream/hidg-gamepad".to_string(),
             nintendo_button_layout: true,
         }
     }
