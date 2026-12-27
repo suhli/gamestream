@@ -19,7 +19,7 @@ use gamestream_protocol::crypto::{
 use gamestream_protocol::enet::EnetServer;
 use gamestream_protocol::mdns::{build_announcement_packet, MdnsServiceInfo};
 use gamestream_protocol::video_rtp::{
-    reconstruct_video_frame, MAX_RTP_HEADER_LEN, RTP_FLAG_EXTENSION, RTP_HEADER_LEN,
+    reconstruct_video_frame, EncVideoHeader, ENC_VIDEO_HEADER_LEN,
 };
 use gamestream_protocol::xml::extract_xml_tag;
 use gamestream_server::tls::build_pinned_client_tls_config;
@@ -689,13 +689,8 @@ async fn full_pairing_rtsp_and_streaming_on_offset_ports() {
         if let Ok(Ok((n, _))) =
             tokio::time::timeout(Duration::from_millis(200), client_video.recv_from(&mut buf)).await
         {
-            let rtp_len = if n > 0 && (buf[0] & RTP_FLAG_EXTENSION) != 0 {
-                MAX_RTP_HEADER_LEN
-            } else {
-                RTP_HEADER_LEN
-            };
-            if n >= rtp_len + 16 {
-                let fidx = u32::from_le_bytes(buf[rtp_len + 4..rtp_len + 8].try_into().unwrap());
+            if n >= ENC_VIDEO_HEADER_LEN + 16 {
+                let fidx = EncVideoHeader::parse(&buf[..n]).unwrap().frame_number;
                 match fidx_target {
                     None => {
                         fidx_target = Some(fidx);

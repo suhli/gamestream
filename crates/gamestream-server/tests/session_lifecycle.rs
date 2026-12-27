@@ -22,7 +22,7 @@ use gamestream_protocol::crypto::{
 };
 use gamestream_protocol::enet::EnetServer;
 use gamestream_protocol::video_rtp::{
-    reconstruct_video_frame, RtpHeader, MAX_RTP_HEADER_LEN, RTP_FLAG_EXTENSION, RTP_HEADER_LEN,
+    reconstruct_video_frame, EncVideoHeader, RtpHeader, ENC_VIDEO_HEADER_LEN,
 };
 use gamestream_protocol::xml::extract_xml_tag;
 use gamestream_server::tls::build_pinned_client_tls_config;
@@ -388,14 +388,8 @@ a=x-ss-general.encryptionEnabled:7\r\n";
         )
         .await
         {
-            let rtp_len = if n > 0 && (recv_buf[0] & RTP_FLAG_EXTENSION) != 0 {
-                MAX_RTP_HEADER_LEN
-            } else {
-                RTP_HEADER_LEN
-            };
-            if n >= rtp_len + 16 {
-                let fidx =
-                    u32::from_le_bytes(recv_buf[rtp_len + 4..rtp_len + 8].try_into().unwrap());
+            if n >= ENC_VIDEO_HEADER_LEN + 16 {
+                let fidx = EncVideoHeader::parse(&recv_buf[..n]).unwrap().frame_number;
                 match target_frame_idx {
                     None => {
                         target_frame_idx = Some(fidx);

@@ -19,6 +19,7 @@ use aes_gcm::Aes128Gcm;
 use cbc::cipher::block_padding::Pkcs7;
 use cbc::cipher::{BlockDecryptMut, BlockEncryptMut};
 use rand::RngCore;
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_128_GCM};
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
@@ -250,6 +251,60 @@ pub fn gcm_stream_iv(seq: u32, origin: u8, stream_tag: u8) -> [u8; 12] {
     iv[10] = origin;
     iv[11] = stream_tag;
     iv
+}
+
+/// Cached AES-128-GCM cipher backed by `ring` (assembly-accelerated on ARMv7/x86_64/aarch64)
+/// so hot paths like `SS_ENC_VIDEO` avoid per-packet key schedule and GHASH table rebuilds.
+pub struct CachedAes128Gcm {
+    key: LessSafeKey,
+}
+
+impl CachedAes128Gcm {
+    pub fn new(key_bytes: &[u8; 16]) -> Result<Self, ProtocolError> {
+        let unbound = UnboundKey::new(&AES_128_GCM, key_bytes)
+            .map_err(|_| ProtocolError::Crypto("ring AES-128-GCM key init failed".into()))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+        })
+    }
+
+    /// Encrypt `buf` in place with empty AAD and return the 16-byte GCM authentication tag.
+    pub fn encrypt_in_place(
+        &self,
+        iv: &[u8; 12],
+        buf: &mut [u8],
+    ) -> Result<[u8; 16], ProtocolError> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(RingNonce::assume_unique_for_key(*iv), Aad::empty(), buf)
+            .map_err(|_| ProtocolError::Crypto("AES-128-GCM encrypt failed".into()))?;
+        let mut tag_arr = [0u8; 16];
+        tag_arr.copy_from_slice(tag.as_ref());
+        Ok(tag_arr)
+    }
+
+    /// Decrypt `ciphertext` with detached 16-byte `tag` and empty AAD.
+    pub fn decrypt_to_vec(
+        &self,
+        iv: &[u8; 12],
+        ciphertext: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let mut buf = Vec::with_capacity(ciphertext.len() + tag.len());
+        buf.extend_from_slice(ciphertext);
+        buf.extend_from_slice(tag);
+        let plain_len = self
+            .key
+            .open_in_place(
+                RingNonce::assume_unique_for_key(*iv),
+                Aad::empty(),
+                &mut buf,
+            )
+            .map_err(|_| ProtocolError::Crypto("AES-128-GCM auth failed".into()))?
+            .len();
+        buf.truncate(plain_len);
+        Ok(buf)
+    }
 }
 
 /// AES-128-GCM encrypt returning `(ciphertext, 16-byte tag)`.

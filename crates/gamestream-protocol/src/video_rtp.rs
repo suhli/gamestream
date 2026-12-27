@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use bytes::{BufMut, BytesMut};
 use media_core::FrameType;
 
-use crate::crypto::{aes_128_gcm_decrypt, aes_128_gcm_encrypt, gcm_stream_iv};
+use crate::crypto::CachedAes128Gcm;
 use crate::fec::ReedSolomonCodec;
 use crate::ProtocolError;
 
@@ -17,6 +17,43 @@ pub const MAX_RTP_HEADER_LEN: usize = RTP_HEADER_LEN + RTP_EXT_LEN;
 pub const NV_VIDEO_PACKET_LEN: usize = 16;
 pub const SHORT_FRAME_HEADER_LEN: usize = 8;
 pub const VIDEO_GCM_TAG_LEN: usize = 16;
+/// Size of Moonlight/Sunshine outer per-packet `ENC_VIDEO_HEADER` (`iv[12] + frameNumber(4) + tag[16]`).
+pub const ENC_VIDEO_HEADER_LEN: usize = 32;
+
+/// Outer per-packet header prepended to every video UDP datagram (data & FEC parity)
+/// when `SS_ENC_VIDEO` (`0x02`) is negotiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncVideoHeader {
+    pub iv: [u8; 12],
+    pub frame_number: u32,
+    pub tag: [u8; 16],
+}
+
+impl EncVideoHeader {
+    pub fn write_to_slice(&self, out: &mut [u8]) {
+        out[0..12].copy_from_slice(&self.iv);
+        out[12..16].copy_from_slice(&self.frame_number.to_le_bytes());
+        out[16..32].copy_from_slice(&self.tag);
+    }
+
+    pub fn parse(buf: &[u8]) -> Result<Self, ProtocolError> {
+        if buf.len() < ENC_VIDEO_HEADER_LEN {
+            return Err(ProtocolError::MalformedPacket(
+                "encrypted video packet shorter than 32-byte ENC_VIDEO_HEADER".into(),
+            ));
+        }
+        let mut iv = [0u8; 12];
+        iv.copy_from_slice(&buf[0..12]);
+        let frame_number = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&buf[16..32]);
+        Ok(Self {
+            iv,
+            frame_number,
+            tag,
+        })
+    }
+}
 
 /// `NV_VIDEO_PACKET.flags` bitmasks (`moonlight-common-c/src/Video.h`).
 pub const FLAG_CONTAINS_PIC_DATA: u8 = 0x01;
@@ -174,7 +211,8 @@ pub struct VideoPacketizer {
     fec_enabled: bool,
     fec_percentage: u8,
     min_required_fec_packets: usize,
-    encryption_key: Option<[u8; 16]>,
+    cipher: Option<CachedAes128Gcm>,
+    gcm_iv_counter: u64,
     rtp_seq: u16,
     stream_packet_index: u32,
     frame_index: u32,
@@ -190,12 +228,16 @@ impl VideoPacketizer {
         min_required_fec_packets: usize,
         encryption_key: Option<[u8; 16]>,
     ) -> Self {
+        let cipher = encryption_key
+            .as_ref()
+            .and_then(|k| CachedAes128Gcm::new(k).ok());
         Self {
             packet_size: packet_size.clamp(512, 1392),
             fec_enabled,
             fec_percentage: fec_percentage.min(50),
             min_required_fec_packets: min_required_fec_packets.max(1),
-            encryption_key,
+            cipher,
+            gcm_iv_counter: 0,
             rtp_seq: 0,
             stream_packet_index: 0,
             frame_index: 0,
@@ -206,6 +248,48 @@ impl VideoPacketizer {
 
     pub fn current_frame_index(&self) -> u32 {
         self.frame_index
+    }
+
+    /// Build a single outgoing UDP datagram (plaintext or `ENC_VIDEO_HEADER` AES-128-GCM wrapped).
+    #[inline]
+    fn build_datagram(
+        &mut self,
+        rtp: RtpHeader,
+        nv_hdr: NvVideoPacketHeader,
+        payload_slice: &[u8],
+        frame_idx: u32,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let plain_len = MAX_RTP_HEADER_LEN + NV_VIDEO_PACKET_LEN + payload_slice.len();
+        let prefix_len = if self.cipher.is_some() {
+            ENC_VIDEO_HEADER_LEN
+        } else {
+            0
+        };
+        let mut pkt = BytesMut::with_capacity(prefix_len + plain_len);
+        if prefix_len > 0 {
+            pkt.put_bytes(0, ENC_VIDEO_HEADER_LEN);
+        }
+        rtp.write_to(&mut pkt);
+        pkt.put_bytes(0, RTP_EXT_LEN);
+        nv_hdr.write_to(&mut pkt);
+        pkt.put_slice(payload_slice);
+
+        let mut out = pkt.to_vec();
+        if let Some(cipher) = &self.cipher {
+            self.gcm_iv_counter = self.gcm_iv_counter.wrapping_add(1);
+            let mut iv = [0u8; 12];
+            iv[0..8].copy_from_slice(&self.gcm_iv_counter.to_le_bytes());
+            iv[10] = b'H';
+            iv[11] = b'V';
+            let tag = cipher.encrypt_in_place(&iv, &mut out[ENC_VIDEO_HEADER_LEN..])?;
+            EncVideoHeader {
+                iv,
+                frame_number: frame_idx,
+                tag,
+            }
+            .write_to_slice(&mut out[..ENC_VIDEO_HEADER_LEN]);
+        }
+        Ok(out)
     }
 
     /// Packetize one encoded Access Unit into GameStream UDP datagrams (data + RS-FEC parity).
@@ -221,18 +305,7 @@ impl VideoPacketizer {
     ) -> Result<Vec<Vec<u8>>, ProtocolError> {
         self.frame_index = self.frame_index.wrapping_add(1);
         let frame_idx = self.frame_index;
-
-        // If SS_ENC_VIDEO is enabled, encrypt the frame payload using AES-128-GCM
-        // (IV = frame_index_le || 0*6 || 'H' || 'V') and append the 16-byte tag.
-        let encrypted_body: Option<Vec<u8>> = if let Some(key) = &self.encryption_key {
-            let iv = gcm_stream_iv(frame_idx, b'H', b'V');
-            let (mut ct, tag) = aes_128_gcm_encrypt(key, &iv, annex_b)?;
-            ct.extend_from_slice(&tag);
-            Some(ct)
-        } else {
-            None
-        };
-        let frame_body: &[u8] = encrypted_body.as_deref().unwrap_or(annex_b);
+        let frame_body: &[u8] = annex_b;
 
         // Sunshine / moonlight-common-c wire sizing:
         // Negotiated `packetSize` = NV_VIDEO_PACKET (16B) + payload_block_size.
@@ -367,10 +440,8 @@ impl VideoPacketizer {
                 let slice_start = global_data_idx * payload_block_size;
                 let payload_slice = &combined[slice_start..slice_start + payload_block_size];
 
-                // Full UDP datagram = RTP (12B, 0x90) + reserved (4B) + NV_VIDEO_PACKET (16B) + payload
-                let mut pkt = BytesMut::with_capacity(
-                    MAX_RTP_HEADER_LEN + NV_VIDEO_PACKET_LEN + payload_block_size,
-                );
+                // Full UDP datagram = [ENC_VIDEO_HEADER (32B) if encrypted] +
+                // RTP (12B, 0x90) + reserved (4B) + NV_VIDEO_PACKET (16B) + payload
                 let rtp = RtpHeader {
                     header: 0x80 | RTP_FLAG_EXTENSION,
                     packet_type: 0x00,
@@ -378,11 +449,7 @@ impl VideoPacketizer {
                     timestamp: rtp_timestamp_90khz,
                     ssrc: self.ssrc,
                 };
-                rtp.write_to(&mut pkt);
-                pkt.put_bytes(0, RTP_EXT_LEN);
-                nv_hdr.write_to(&mut pkt);
-                pkt.put_slice(payload_slice);
-                packets.push(pkt.to_vec());
+                packets.push(self.build_datagram(rtp, nv_hdr, payload_slice, frame_idx)?);
 
                 shard_refs.push(payload_slice);
                 self.rtp_seq = self.rtp_seq.wrapping_add(1);
@@ -421,11 +488,7 @@ impl VideoPacketizer {
                         ),
                     };
 
-                    // Parity datagram has identical wire length:
-                    // RTP (12B, 0x90) + reserved (4B) + parity NV header (16B) + RS parity payload
-                    let mut pkt = BytesMut::with_capacity(
-                        MAX_RTP_HEADER_LEN + NV_VIDEO_PACKET_LEN + p_payload.len(),
-                    );
+                    // Parity datagram has identical wire length (and identical outer ENC_VIDEO_HEADER if encrypted)
                     let rtp = RtpHeader {
                         header: 0x80 | RTP_FLAG_EXTENSION,
                         packet_type: 0x00,
@@ -433,11 +496,7 @@ impl VideoPacketizer {
                         timestamp: rtp_timestamp_90khz,
                         ssrc: self.ssrc,
                     };
-                    rtp.write_to(&mut pkt);
-                    pkt.put_bytes(0, RTP_EXT_LEN);
-                    nv_hdr.write_to(&mut pkt);
-                    pkt.put_slice(&p_payload);
-                    packets.push(pkt.to_vec());
+                    packets.push(self.build_datagram(rtp, nv_hdr, &p_payload, frame_idx)?);
 
                     self.rtp_seq = self.rtp_seq.wrapping_add(1);
                 }
@@ -479,8 +538,25 @@ pub fn reconstruct_video_frame(
     let mut blocks: HashMap<u8, BlockAcc> = HashMap::new();
 
     let mut shard_payload_len = 0usize;
+    let cipher = match encryption_key {
+        Some(key) => Some(CachedAes128Gcm::new(key)?),
+        None => None,
+    };
 
-    for pkt in received_packets {
+    for raw_pkt in received_packets {
+        let decrypted_storage: Vec<u8>;
+        let pkt: &[u8] = if let Some(cipher) = &cipher {
+            let enc_hdr = EncVideoHeader::parse(raw_pkt)?;
+            decrypted_storage = cipher.decrypt_to_vec(
+                &enc_hdr.iv,
+                &raw_pkt[ENC_VIDEO_HEADER_LEN..],
+                &enc_hdr.tag,
+            )?;
+            &decrypted_storage
+        } else {
+            raw_pkt.as_slice()
+        };
+
         let rtp = RtpHeader::parse(pkt)?;
         let rtp_len = if (rtp.header & RTP_FLAG_EXTENSION) != 0 {
             MAX_RTP_HEADER_LEN
@@ -567,21 +643,6 @@ pub fn reconstruct_video_frame(
         assembled_payload.truncate(assembled_payload.len() - trailing_pad);
     }
 
-    let annex_b = if let Some(key) = encryption_key {
-        if assembled_payload.len() < VIDEO_GCM_TAG_LEN {
-            return Err(ProtocolError::Crypto(
-                "encrypted video frame too short".into(),
-            ));
-        }
-        let split = assembled_payload.len() - VIDEO_GCM_TAG_LEN;
-        let mut tag = [0u8; 16];
-        tag.copy_from_slice(&assembled_payload[split..]);
-        let iv = gcm_stream_iv(frame_index, b'H', b'V');
-        aes_128_gcm_decrypt(key, &iv, &assembled_payload[..split], &tag)?
-    } else {
-        assembled_payload
-    };
-
     Ok(ReconstructedVideoFrame {
         frame_index,
         frame_type: if hdr.frame_type == 2 {
@@ -590,7 +651,7 @@ pub fn reconstruct_video_frame(
             FrameType::PFrame
         },
         rtp_timestamp,
-        annex_b,
+        annex_b: assembled_payload,
     })
 }
 
@@ -601,14 +662,27 @@ mod tests {
     #[test]
     fn video_packetize_fec_loss_recovery_and_encryption() {
         let key = [0x5Au8; 16];
-        let mut packetizer = VideoPacketizer::new(1024, true, 20, 2, Some(key));
+        // Negotiated packetSize with SS_ENC_VIDEO enabled is 1024 - 32 = 992
+        let mut packetizer = VideoPacketizer::new(992, true, 20, 2, Some(key));
 
         // 8.5 KiB simulated IDR frame
         let frame_data: Vec<u8> = (0..8700).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
         let packets = packetizer
             .packetize_frame(&frame_data, FrameType::Idr, 90_000, 1_500)
             .unwrap();
-        assert!(packets.len() >= 11); // 9 data + >=2 parity
+        assert!(packets.len() >= 11); // >=9 data + >=2 parity
+
+        // Verify ENC_VIDEO_HEADER wire layout (32B outer header + 16B RTP + 992B = 1040B)
+        let mut seen_ivs = std::collections::HashSet::new();
+        for pkt in &packets {
+            assert_eq!(pkt.len(), ENC_VIDEO_HEADER_LEN + MAX_RTP_HEADER_LEN + 992);
+            let hdr = EncVideoHeader::parse(pkt).unwrap();
+            assert_eq!(hdr.frame_number, 1);
+            assert!(
+                seen_ivs.insert(hdr.iv),
+                "every encrypted video packet must use a unique GCM IV"
+            );
+        }
 
         // Simulate losing 2 data packets (packet 0 with SOF header + packet 4)
         let mut received: Vec<Vec<u8>> = packets
@@ -624,9 +698,12 @@ mod tests {
         assert_eq!(rec.rtp_timestamp, 90_000);
         assert_eq!(rec.annex_b, frame_data);
 
-        // Wrong decryption key must fail GCM auth
+        // Wrong decryption key or tampered byte must fail GCM auth
         let bad_key = [0x01u8; 16];
         assert!(reconstruct_video_frame(&received, Some(&bad_key)).is_err());
+        let mut tampered = received.clone();
+        tampered[0][ENC_VIDEO_HEADER_LEN + 5] ^= 0x01;
+        assert!(reconstruct_video_frame(&tampered, Some(&key)).is_err());
 
         // Plaintext mode check
         received.clear();
@@ -634,6 +711,7 @@ mod tests {
         let pkts2 = plain_pkt
             .packetize_frame(&frame_data[..2500], FrameType::PFrame, 91_500, 500)
             .unwrap();
+        assert_eq!(pkts2[0].len(), MAX_RTP_HEADER_LEN + 1024);
         let rec2 = reconstruct_video_frame(&pkts2[1..], None).unwrap();
         assert_eq!(rec2.frame_type, FrameType::PFrame);
         assert_eq!(rec2.annex_b, &frame_data[..2500]);

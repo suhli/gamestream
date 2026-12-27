@@ -14,8 +14,9 @@
 - **全局端口偏移与异步 UPnP IGD 映射 (`gamestream-server` + `streamd`)**
   - `ServerConfig` 支持顶层 `port_offset`（默认 `0`，`checked_add` 防溢出与同协议 TCP/UDP 冲突检查，保留测试端口 `0` 动态分配，mDNS `5353` / Management API / SSDP `1900` 不偏移）与 `upnp`（默认 `false`）。
   - `/serverinfo` 返回最终生效的 `HttpsPort`、`ExternalPort`、保留局域网 `LocalIP` 并仅在 UPnP 获知可路由公网 IPv4 时附带 `ExternalIP`；`/launch` 与 `/resume` 结合请求 `Host` 与偏移后 RTSP 端口生成 `sessionUrl0`；RTSP `SETUP` 与 mDNS SRV 均使用最终生效端口。
-  - 零新增第三方依赖实现异步 UPnP IGD v1/v2 客户端（复用 Tokio + `socket2` + `httparse`，支持 `WANIPConnection:1/2` 与 `WANPPPConnection:1`），支持映射前/清理前归属核验（绝不覆盖或删除 Windows Sunshine 等其他设备映射）、部分失败回滚、有限租期续租与 `725` 永久租期兼容、路由器重启恢复以及 RFC1918/CGNAT 告警。
-  - 自动化集成测试（`port_offset_and_upnp.rs` + `config.rs` + `upnp.rs`）通过真实本地 UDP SSDP + TCP HTTP/SOAP Mock IGD 网关覆盖全部 14 项验收场景。
+  - 零新增第三方依赖实现异步 UPnP IGD v1/v2 客户端（复用 Tokio + `socket2` + `httparse`，支持 `WANIPConnection:1/2` 与 `WANPPPConnection:1`），支持多 IGD 默认路由与公网 WAN IP 优选、映射前/清理前归属核验（绝不覆盖或删除 Windows Sunshine 等其他设备映射）、部分失败回滚、有限租期续租与 `725` 永久租期兼容、路由器重启恢复以及 RFC1918/CGNAT 告警。
+  - 按 `moonlight-common-c` 线协议实现 `SS_ENC_VIDEO` 逐包 32 字节 `ENC_VIDEO_HEADER`（`iv[12] + LE frameNumber + tag[16]`）封装，并采用 `ring` 预缓存 `AES_128_GCM` 汇编加速句柄。
+  - 自动化集成测试（`port_offset_and_upnp.rs` + `config.rs` + `upnp.rs`）通过真实本地 UDP SSDP + TCP HTTP/SOAP Mock IGD 网关覆盖全部 14 项验收场景及双 IGD 抢答选优场景。
 - **RV1106 双进程后端与二进制 IPC (`backend-rv1106` + `gamestream-server` + `streamd`)**
   - 版本化二进制 Unix Domain Socket 协议（独立 `ctrl.sock` / `data.sock`，`SOCK_STREAM` + 16 字节帧头 + 48 字节视频元数据，控制帧上限 `4 KiB`、数据帧上限 `4 MiB`，严禁 JSON/Base64 视频封装）。
   - `StreamBackendFactory` 正式工厂支持 `rv1106`、`test-file`、`test-synthetic`；选择 `rv1106` 失败时明确报错，绝不自动降级测试画面。
@@ -44,8 +45,8 @@
 | **真实 HDMI-IN + RKMPI VENC 采集与 `ffprobe`/`ffmpeg` 真解码** | **待实机验证** | `KVM_HOST=<IP> ./scripts/test-hdmi.sh h264 10` 及 `h265 10` |
 | **HDMI 热插拔 / NS2 休眠唤醒 / 动态分辨率切换** | **待实机验证** | 见 [docs/hardware-validation.md](hardware-validation.md) |
 | **1080p60 实测 FPS、码率、P50/P95/P99 本地延迟、CPU 与 RSS** | **待实机验证** | `stream-capture --benchmark --duration 60` |
-| **真实家用路由器 UPnP IGD 映射与外网 Moonlight 串流** | **待实机验证** | 在真实路由器确认 UPnP 开启后测试 `port_offset = 1000` + `upnp = true`（注意：UPnP 映射成功不代表外网可达，需同时排查双重 NAT / CGNAT 与外网视频加密配置） |
-| **真实 Moonlight 客户端连接与播放（PC / Android / iOS / Switch）** | **局域网已验证（iPad VoidLink 1080p60 H.265 + 48kHz HDMI 音频 + Switch 2 USB HID 手柄）；外网与多端口待实测** | 局域网与外网（`home.example.com:48989`）连接板端 `streamd` 验证配对、画面、音频、手柄与断线清理 |
+| **真实家用路由器 UPnP IGD 映射与外网 Moonlight 串流** | **已实机验证（Netgear R6400 主路由 + 二级 AP TL-WDR7660 多 IGD 优选、`48984~49010` 7 条映射与 `SIGTERM` 清理、蜂窝外网 1080p60 H.265 + `enc_flags=7` 全加密串流实测 `streamd` CPU 34.9% / 整机空闲 32.4% / RSS 4.2 MB）** | 更多品牌路由器（含 `WANPPPConnection` 与 CGNAT 环境）仍建议按手册实测 |
+| **真实 Moonlight 客户端连接与播放（PC / Android / iOS / Switch）** | **VoidLink (iOS/iPadOS) 局域网与蜂窝外网已验证（`port_offset = 1000` + `upnp = true` + `encrypt_video = true` `enc_flags = 7` + 48kHz HDMI 音频 + Switch 2 USB HID 手柄）；Moonlight PC (Qt) / Android 待实测** | 局域网与外网（`home.example.com:48989`）连接板端 `streamd` 验证配对、画面、音频、手柄与断线清理 |
 
 ### 真实 Moonlight 客户端验证记录表（待实测填写）
 
