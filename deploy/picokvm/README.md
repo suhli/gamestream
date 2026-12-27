@@ -8,6 +8,7 @@
 - `probe.sh`：只读硬件、设备占用、watchdog 风险与动态库探测脚本
 - `takeover.sh`：安全、可逆地释放原厂 `kvm_app`/`kvm_video`（仅优雅停止经身份校验的原厂主服务、不修改启动项；实际看门狗解除需在板端实测验证）
 - `usb-gamepad.sh`：纯内存 ConfigFS 可逆切换脚本（将 OTG 设备切换为 Switch/Switch 2 兼容的 HORI Pokken USB HID 手柄并暴露 `/run/gamestream/hidg-gamepad`，`restore` 恢复原厂 `kvm` gadget）
+- `autostart.sh`：独立可逆开机自启管理脚本（`install` 安装 `/etc/init.d/S99gamestream`、不改任何原厂脚本，开机后第一时间切换 USB HID 止住 125 Hz uevent 风暴、优雅接管看门狗并等待 `eth0` DHCP 就绪后拉起 `streamd`；支持 `disable`/`enable`/`uninstall`）
 - `start.sh` / `stop.sh`：启动（自动调用 `usb-gamepad.sh enable`）与停止 `streamd`
 - `restore.sh`：停止 GameStream、恢复原厂 USB gadget 并重启原厂 PicoKVM 服务
 - `SHA256SUMS`：二进制与脚本校验和

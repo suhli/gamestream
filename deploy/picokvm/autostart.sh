@@ -1,0 +1,251 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Reversible boot-time autostart manager for GameStream on Luckfox PicoKVM.
+#
+# Safety & anti-storm design:
+# - Never modifies any existing vendor /etc/init.d/* script, /oem/usr/bin/RkLunch.sh,
+#   /etc/inittab, DTB, or firmware. Only installs/removes a standalone /etc/init.d/S99gamestream.
+# - Runs asynchronously in the background during boot so S50sshd / console are never blocked.
+# - Waits for vendor kvm_app to initialize /sys/kernel/config/usb_gadget/kvm/UDC (0.2s poll),
+#   then IMMEDIATELY switches OTG to Switch HID gamepad (`usb-gamepad.sh enable`) to stop the
+#   125 Hz Switch 2 Dock uevent storm within ~1s of boot before udevd can consume RAM.
+# - Gracefully hands off video & /dev/watchdog via takeover.sh (NEVER SIGKILL).
+# - Waits for eth0 DHCP IPv4 before launching streamd so mDNS/RTSP advertise the LAN IP.
+#
+# Usage:
+#   ./autostart.sh install    # Install standalone /etc/init.d/S99gamestream
+#   ./autostart.sh uninstall  # Remove /etc/init.d/S99gamestream (restores stock boot)
+#   ./autostart.sh disable    # Temporarily skip autostart via autostart.disabled marker
+#   ./autostart.sh enable     # Remove autostart.disabled marker
+#   ./autostart.sh status     # Show autostart installation & runtime status
+#   ./autostart.sh boot       # Internal boot worker (called by /etc/init.d/S99gamestream)
+
+set -eu
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "ERROR: autostart.sh must run as root." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+INIT_LINK="/etc/init.d/S99gamestream"
+INIT_MARKER="# GAMESTREAM_AUTOSTART_INIT"
+DISABLE_FLAG="${SCRIPT_DIR}/autostart.disabled"
+GADGET_DIR="${USB_GADGET_DIR:-/sys/kernel/config/usb_gadget/kvm}"
+
+base="/run"
+[ -d "$base" ] || base="/var/run"
+RUNTIME_DIR="${base}/gamestream"
+LOGFILE="${RUNTIME_DIR}/autostart.log"
+
+ensure_runtime_dir() {
+    if [ -L "$RUNTIME_DIR" ]; then
+        echo "ERROR: Refusing symlink runtime dir $RUNTIME_DIR" >&2
+        exit 1
+    fi
+    if [ ! -d "$RUNTIME_DIR" ]; then
+        umask 077
+        mkdir -p "$RUNTIME_DIR"
+    fi
+    chmod 0700 "$RUNTIME_DIR"
+}
+
+log() {
+    printf '%s [autostart] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+}
+
+has_lan_ipv4() {
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 addr show dev eth0 2>/dev/null | grep -q 'inet ' && return 0
+    fi
+    if command -v ifconfig >/dev/null 2>&1; then
+        ifconfig eth0 2>/dev/null | grep -q 'inet addr:' && return 0
+    fi
+    return 1
+}
+
+do_boot() {
+    ensure_runtime_dir
+    if [ -f "$DISABLE_FLAG" ]; then
+        log "autostart.disabled present at ${DISABLE_FLAG}; leaving vendor PicoKVM active."
+        exit 0
+    fi
+
+    log "=== GameStream boot autostart begin (dir=${SCRIPT_DIR}) ==="
+
+    # 1. Wait up to 30s (0.2s poll) for vendor kvm_app to initialize /sys/kernel/config/usb_gadget/kvm
+    #    and bind UDC, then IMMEDIATELY switch to HORI Pokken HID gamepad to cut off any 125 Hz
+    #    Switch 2 Dock uevent storm before udevd consumes CPU/RAM.
+    i=0
+    gadget_ready=0
+    while [ "$i" -lt 150 ]; do
+        if [ -d "${GADGET_DIR}/configs/c.1" ]; then
+            cur_udc="$(cat "${GADGET_DIR}/UDC" 2>/dev/null || true)"
+            if [ -n "$cur_udc" ]; then
+                gadget_ready=1
+                break
+            fi
+        fi
+        sleep 0.2
+        i=$((i + 1))
+    done
+
+    if [ "$gadget_ready" -eq 1 ]; then
+        log "Detected vendor USB gadget bound to UDC (${cur_udc}) after $((i / 5))s; switching to Switch HID gamepad immediately..."
+        if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
+            if "${SCRIPT_DIR}/usb-gamepad.sh" enable; then
+                log "USB HID gamepad enabled (uevent storm prevented)."
+            else
+                log "WARNING: usb-gamepad.sh enable failed; continuing boot sequence."
+            fi
+        fi
+    else
+        log "WARNING: Vendor USB gadget did not appear within 30s; proceeding to takeover."
+    fi
+
+    # 2. Give kvm_app ~2s to finish initializing its SIGTERM handler & children before graceful takeover.
+    sleep 2
+    if [ -x "${SCRIPT_DIR}/takeover.sh" ]; then
+        log "Running safe takeover.sh (graceful SIGTERM + watchdog handoff)..."
+        if ! "${SCRIPT_DIR}/takeover.sh" "${SCRIPT_DIR}/streamd.toml"; then
+            log "ERROR: takeover.sh failed; aborting streamd startup to preserve board safety."
+            exit 1
+        fi
+    else
+        log "ERROR: ${SCRIPT_DIR}/takeover.sh missing or not executable."
+        exit 1
+    fi
+
+    # 3. Wait up to 25s for eth0 to receive a DHCP IPv4 address so mDNS/RTSP advertise LAN IP.
+    j=0
+    while [ "$j" -lt 50 ]; do
+        if has_lan_ipv4; then
+            log "eth0 IPv4 ready after $((j / 2))s."
+            break
+        fi
+        sleep 0.5
+        j=$((j + 1))
+    done
+    if ! has_lan_ipv4; then
+        log "WARNING: eth0 has no IPv4 yet after 25s; starting streamd anyway (bound to 0.0.0.0)."
+    fi
+
+    # 4. Re-assert Switch HID gadget (idempotent) and launch streamd.
+    if [ -x "${SCRIPT_DIR}/start.sh" ]; then
+        log "Launching streamd via start.sh..."
+        "${SCRIPT_DIR}/start.sh" "${SCRIPT_DIR}/streamd.toml"
+        log "=== GameStream boot autostart complete ==="
+    else
+        log "ERROR: ${SCRIPT_DIR}/start.sh missing or not executable."
+        exit 1
+    fi
+}
+
+do_install() {
+    if [ -e "$INIT_LINK" ] && ! grep -q "$INIT_MARKER" "$INIT_LINK" 2>/dev/null; then
+        echo "ERROR: $INIT_LINK already exists and is not managed by GameStream; refusing to overwrite." >&2
+        exit 1
+    fi
+    rm -f "$DISABLE_FLAG"
+    cat > "${INIT_LINK}.tmp" <<EOF
+#!/bin/sh
+${INIT_MARKER}
+# Standalone reversible GameStream autostart hook (does not modify any vendor init script).
+# Remove with: ${SCRIPT_DIR}/autostart.sh uninstall
+# Or temporarily disable with: touch ${DISABLE_FLAG}
+
+GAMESTREAM_DIR="${SCRIPT_DIR}"
+BASE="/run"
+[ -d "\$BASE" ] || BASE="/var/run"
+RDIR="\${BASE}/gamestream"
+
+case "\$1" in
+    start)
+        if [ -x "\${GAMESTREAM_DIR}/autostart.sh" ] && [ ! -f "\${GAMESTREAM_DIR}/autostart.disabled" ]; then
+            umask 077
+            mkdir -p "\$RDIR"
+            chmod 0700 "\$RDIR"
+            nohup "\${GAMESTREAM_DIR}/autostart.sh" boot >> "\${RDIR}/autostart.log" 2>&1 </dev/null &
+        fi
+        ;;
+    stop)
+        if [ -x "\${GAMESTREAM_DIR}/stop.sh" ]; then
+            "\${GAMESTREAM_DIR}/stop.sh" || true
+        fi
+        ;;
+    restart)
+        "\$0" stop
+        "\$0" start
+        ;;
+    status)
+        if [ -x "\${GAMESTREAM_DIR}/autostart.sh" ]; then
+            "\${GAMESTREAM_DIR}/autostart.sh" status
+        fi
+        ;;
+    *)
+        echo "Usage: \$0 {start|stop|restart|status}" >&2
+        exit 1
+        ;;
+esac
+exit 0
+EOF
+    chmod 0755 "${INIT_LINK}.tmp"
+    mv -f "${INIT_LINK}.tmp" "$INIT_LINK"
+    sync
+    echo "Installed standalone autostart init script: ${INIT_LINK}"
+    echo "  Disable temporarily : ${SCRIPT_DIR}/autostart.sh disable"
+    echo "  Uninstall completely: ${SCRIPT_DIR}/autostart.sh uninstall"
+}
+
+do_uninstall() {
+    if [ ! -e "$INIT_LINK" ]; then
+        echo "Autostart init script is not installed (${INIT_LINK} absent)."
+        exit 0
+    fi
+    if ! grep -q "$INIT_MARKER" "$INIT_LINK" 2>/dev/null; then
+        echo "ERROR: ${INIT_LINK} does not carry GameStream marker; refusing to delete." >&2
+        exit 1
+    fi
+    rm -f "$INIT_LINK"
+    sync
+    echo "Removed ${INIT_LINK}. Board will boot stock PicoKVM on next reboot."
+}
+
+do_status() {
+    if [ -x "$INIT_LINK" ] && grep -q "$INIT_MARKER" "$INIT_LINK" 2>/dev/null; then
+        echo "Init script : installed (${INIT_LINK})"
+    else
+        echo "Init script : NOT installed"
+    fi
+    if [ -f "$DISABLE_FLAG" ]; then
+        echo "Boot switch : DISABLED (${DISABLE_FLAG} exists)"
+    else
+        echo "Boot switch : enabled"
+    fi
+    if [ -f "${RUNTIME_DIR}/streamd.pid" ]; then
+        echo "streamd PID : $(grep '^PID=' "${RUNTIME_DIR}/streamd.pid" 2>/dev/null | cut -d= -f2 || echo unknown)"
+    else
+        echo "streamd PID : not running"
+    fi
+    if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
+        "${SCRIPT_DIR}/usb-gamepad.sh" status
+    fi
+    if [ -f "$LOGFILE" ]; then
+        echo "=== Recent ${LOGFILE} ==="
+        tail -n 20 "$LOGFILE"
+    fi
+}
+
+CMD="${1:-status}"
+case "$CMD" in
+    install)   do_install ;;
+    uninstall) do_uninstall ;;
+    disable)   touch "$DISABLE_FLAG" && sync && echo "Autostart disabled (${DISABLE_FLAG})." ;;
+    enable)    rm -f "$DISABLE_FLAG" && sync && echo "Autostart enabled." ;;
+    status)    do_status ;;
+    boot)      do_boot ;;
+    *)
+        echo "Usage: $0 {install|uninstall|enable|disable|status|boot}" >&2
+        exit 1
+        ;;
+esac

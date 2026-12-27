@@ -133,15 +133,16 @@ proc_start_time() {
 is_exact_supervisor_pid() {
     pid="$1"
     [ -r "/proc/${pid}/comm" ] || return 1
-    comm="$(cat "/proc/${pid}/comm" 2>/dev/null || true)"
-    exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
-    [ -n "$exe" ] || return 1
-    exe_clean="${exe% (deleted)}"
-    base_exe="$(basename "$exe_clean" 2>/dev/null || true)"
+    # Read comm via shell built-in first (zero forks for non-matching PIDs on single-core RV1106)
+    IFS= read -r comm < "/proc/${pid}/comm" 2>/dev/null || return 1
     case "$comm" in
         kvm_app|picokvm|jetkvm) ;;
         *) return 1 ;;
     esac
+    exe="$(readlink "/proc/${pid}/exe" 2>/dev/null || true)"
+    [ -n "$exe" ] || return 1
+    exe_clean="${exe% (deleted)}"
+    base_exe="${exe_clean##*/}"
     case "$base_exe" in
         kvm_app|picokvm|jetkvm) return 0 ;;
         *) return 1 ;;
