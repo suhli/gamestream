@@ -74,16 +74,41 @@ start_tailscale_if_configured() {
     fi
     if pidof tailscaled >/dev/null 2>&1; then
         log "tailscaled already running (PID $(pidof tailscaled))."
-        return 0
+    else
+        mkdir -p /run/tailscale
+        log "Starting tailscaled (state=${ts_state}, GOMEMLIMIT=32MiB)..."
+        GOGC=20 GOMEMLIMIT=32MiB nohup /usr/bin/tailscaled \
+            --state="$ts_state" \
+            --socket="$ts_sock" \
+            --port=41641 \
+            >"$ts_log" 2>&1 </dev/null &
     fi
 
-    mkdir -p /run/tailscale
-    log "Starting tailscaled (state=${ts_state}, GOMEMLIMIT=32MiB)..."
-    GOGC=20 GOMEMLIMIT=32MiB nohup /usr/bin/tailscaled \
-        --state="$ts_state" \
-        --socket="$ts_sock" \
-        --port=41641 \
-        >"$ts_log" 2>&1 </dev/null &
+    # If management_port is enabled on loopback, expose it strictly on the tailscale0 IPv4
+    # as well (never on LAN eth0) once tailscale0 comes up.
+    mgmt_port="$(awk -F= '/^[[:space:]]*management_port[[:space:]]*=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "${SCRIPT_DIR}/streamd.toml" 2>/dev/null || true)"
+    if [ -n "$mgmt_port" ] && [ "$mgmt_port" -gt 0 ] 2>/dev/null && command -v socat >/dev/null 2>&1; then
+        (
+            proxy_pid_file="${RUNTIME_DIR}/ts-mgmt-proxy.pid"
+            k=0
+            ts_ip=""
+            while [ "$k" -lt 40 ]; do
+                ts_ip="$(/usr/bin/tailscale --socket="$ts_sock" ip -4 2>/dev/null | head -n 1 || true)"
+                [ -n "$ts_ip" ] && break
+                sleep 0.5
+                k=$((k + 1))
+            done
+            if [ -n "$ts_ip" ]; then
+                if [ -f "$proxy_pid_file" ]; then
+                    old_pid="$(cat "$proxy_pid_file" 2>/dev/null || true)"
+                    [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null || true
+                fi
+                nohup socat "TCP4-LISTEN:${mgmt_port},bind=${ts_ip},reuseaddr,fork" "TCP4:127.0.0.1:${mgmt_port}" \
+                    >/dev/null 2>&1 </dev/null &
+                echo "$!" > "$proxy_pid_file"
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+    fi
 }
 
 do_boot() {
