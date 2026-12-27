@@ -166,6 +166,10 @@ pub struct UpnpOptions {
     pub ssdp_bind_ip: Ipv4Addr,
     /// Timeout waiting for SSDP M-SEARCH replies.
     pub discovery_timeout: Duration,
+    /// Extra window after the first SSDP reply to collect additional IGD gateways on multi-router LANs.
+    pub multi_gateway_collect_window: Duration,
+    /// Optional explicit preferred gateway IPv4 (defaults to OS default route gateway on Linux).
+    pub preferred_gateway_ip: Option<Ipv4Addr>,
     /// Timeout for each HTTP XML fetch or SOAP RPC.
     pub http_timeout: Duration,
     /// Requested mapping lease duration in seconds (`3600` = 1h; falls back to `0` if router returns 725).
@@ -186,6 +190,8 @@ impl Default for UpnpOptions {
             ssdp_target: SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT),
             ssdp_bind_ip: Ipv4Addr::UNSPECIFIED,
             discovery_timeout: Duration::from_secs(3),
+            multi_gateway_collect_window: Duration::from_millis(500),
+            preferred_gateway_ip: None,
             http_timeout: Duration::from_secs(3),
             lease_duration_secs: 3600,
             verify_interval: Duration::from_secs(300),
@@ -326,6 +332,9 @@ pub struct DiscoveredGateway {
     pub control_url: String,
     pub service_type: String,
     pub lan_ip: Ipv4Addr,
+    pub gateway_ip: Option<Ipv4Addr>,
+    pub friendly_name: Option<String>,
+    pub wan_ip: Option<Ipv4Addr>,
     parsed_control: ParsedHttpUrl,
 }
 
@@ -539,11 +548,17 @@ async fn discover_and_map(
     info!(
         control_url = %gw.control_url,
         service_type = %gw.service_type,
+        friendly_name = gw.friendly_name.as_deref().unwrap_or("unknown"),
+        gateway_ip = ?gw.gateway_ip,
         lan_ip = %gw.lan_ip,
         "UPnP IGD gateway discovered"
     );
 
-    let wan_ip = match get_external_ip_address(&gw, options.http_timeout).await {
+    let wan_ip_res = match gw.wan_ip {
+        Some(ip) => Ok(ip),
+        None => get_external_ip_address(&gw, options.http_timeout).await,
+    };
+    let wan_ip = match wan_ip_res {
         Ok(ip) => {
             let kind = classify_wan_ipv4(ip);
             info!(wan_ip = %ip, wan_ip_kind = ?kind, "UPnP gateway reported external IPv4");
@@ -843,23 +858,35 @@ pub async fn discover_gateway(options: &UpnpOptions) -> Result<DiscoveredGateway
     }
 
     let deadline = tokio::time::Instant::now() + options.discovery_timeout;
-    let mut locations: Vec<String> = Vec::new();
+    let mut collect_deadline: Option<tokio::time::Instant> = None;
+    let mut locations: Vec<(Option<Ipv4Addr>, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut buf = [0u8; 2048];
 
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let recv_wait = if locations.is_empty() {
-            remaining
-        } else {
-            // Once at least one gateway responded, briefly collect any additional replies.
-            remaining.min(Duration::from_millis(150))
+    loop {
+        let now = tokio::time::Instant::now();
+        let active_deadline = match collect_deadline {
+            Some(cd) => deadline.min(cd),
+            None => deadline,
         };
+        if now >= active_deadline {
+            break;
+        }
+        let recv_wait = active_deadline.saturating_duration_since(now);
         match tokio::time::timeout(recv_wait, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, _peer))) => {
+            Ok(Ok((n, peer))) => {
                 if let Some(loc) = extract_http_header(&buf[..n], "location") {
                     if seen.insert(loc.clone()) {
-                        locations.push(loc);
+                        let peer_v4 = match peer {
+                            SocketAddr::V4(v4) => Some(*v4.ip()),
+                            SocketAddr::V6(_) => None,
+                        };
+                        locations.push((peer_v4, loc));
+                        if collect_deadline.is_none() {
+                            collect_deadline = Some(
+                                tokio::time::Instant::now() + options.multi_gateway_collect_window,
+                            );
+                        }
                     }
                 }
             }
@@ -875,10 +902,16 @@ pub async fn discover_gateway(options: &UpnpOptions) -> Result<DiscoveredGateway
         return Err("no UPnP IGD gateway responded to SSDP M-SEARCH".into());
     }
 
+    let mut candidates: Vec<DiscoveredGateway> = Vec::new();
     let mut last_err = String::new();
-    for loc in locations {
-        match inspect_igd_description(&loc, options.http_timeout).await {
-            Ok(gw) => return Ok(gw),
+    for (peer_v4, loc) in locations {
+        match inspect_igd_description(&loc, peer_v4, options.http_timeout).await {
+            Ok(mut gw) => {
+                if let Ok(ip) = get_external_ip_address(&gw, options.http_timeout).await {
+                    gw.wan_ip = Some(ip);
+                }
+                candidates.push(gw);
+            }
             Err(e) => {
                 debug!(location = %loc, error = %e, "ignoring non-IGD or invalid UPnP device");
                 last_err = e;
@@ -886,13 +919,137 @@ pub async fn discover_gateway(options: &UpnpOptions) -> Result<DiscoveredGateway
         }
     }
 
-    Err(format!(
-        "discovered UPnP device(s) but none exposed WANIPConnection/WANPPPConnection ({last_err})"
-    ))
+    if candidates.is_empty() {
+        return Err(format!(
+            "discovered UPnP device(s) but none exposed WANIPConnection/WANPPPConnection ({last_err})"
+        ));
+    }
+
+    let default_gw = options
+        .preferred_gateway_ip
+        .or_else(detect_default_gateway_ipv4);
+
+    if candidates.len() > 1 {
+        info!(
+            candidate_count = candidates.len(),
+            default_gateway = ?default_gw,
+            "multiple UPnP IGD gateways detected on LAN; ranking by default route and public WAN IP"
+        );
+        for (idx, c) in candidates.iter().enumerate() {
+            let matches_default = default_gw.is_some() && c.gateway_ip == default_gw;
+            let wan_kind = c.wan_ip.map(classify_wan_ipv4);
+            info!(
+                index = idx,
+                friendly_name = c.friendly_name.as_deref().unwrap_or("unknown"),
+                gateway_ip = ?c.gateway_ip,
+                control_url = %c.control_url,
+                wan_ip = ?c.wan_ip,
+                wan_ip_kind = ?wan_kind,
+                matches_default_gateway = matches_default,
+                "UPnP IGD candidate"
+            );
+        }
+    }
+
+    let best = select_best_gateway(candidates, default_gw)
+        .ok_or_else(|| "no valid UPnP IGD gateway candidate".to_string())?;
+    Ok(best)
+}
+
+/// Choose the highest-priority UPnP IGD gateway when multiple routers/APs respond on the LAN.
+///
+/// Ranking priority:
+/// 1. Matches the host's default route gateway IPv4 (traffic actually exits through it)
+/// 2. Reports a publicly routable WAN IPv4 (avoids secondary APs / double-NAT sub-routers)
+/// 3. Reports any valid WAN IPv4
+///
+/// Ties preserve discovery order.
+fn select_best_gateway(
+    mut candidates: Vec<DiscoveredGateway>,
+    default_gateway: Option<Ipv4Addr>,
+) -> Option<DiscoveredGateway> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let score = |gw: &DiscoveredGateway| -> (bool, bool, bool) {
+        let matches_default = default_gateway.is_some() && gw.gateway_ip == default_gateway;
+        let is_public_wan = gw.wan_ip.map(classify_wan_ipv4) == Some(WanIpKind::Public);
+        let has_wan_ip = gw.wan_ip.is_some();
+        (matches_default, is_public_wan, has_wan_ip)
+    };
+
+    let mut best_idx = 0usize;
+    let mut best_score = score(&candidates[0]);
+    for (idx, cand) in candidates.iter().enumerate().skip(1) {
+        let s = score(cand);
+        if s > best_score {
+            best_score = s;
+            best_idx = idx;
+        }
+    }
+    Some(candidates.swap_remove(best_idx))
+}
+
+/// Detect the host's active IPv4 default gateway from `/proc/net/route` on Linux.
+fn detect_default_gateway_ipv4() -> Option<Ipv4Addr> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/net/route").ok()?;
+        parse_linux_proc_net_route_default_gateway(&content)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Parse `/proc/net/route` and return the IPv4 default gateway with the lowest metric.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_linux_proc_net_route_default_gateway(contents: &str) -> Option<Ipv4Addr> {
+    const RTF_UP: u32 = 0x0001;
+    const RTF_GATEWAY: u32 = 0x0002;
+
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for line in contents.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let dest = cols[1];
+        let gw_hex = cols[2];
+        let flags_hex = cols[3];
+        let metric_str = cols[6];
+        let mask = cols[7];
+
+        if dest != "00000000" || mask != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags_hex, 16) else {
+            continue;
+        };
+        if (flags & (RTF_UP | RTF_GATEWAY)) != (RTF_UP | RTF_GATEWAY) {
+            continue;
+        }
+        let Ok(gw_raw) = u32::from_str_radix(gw_hex, 16) else {
+            continue;
+        };
+        // Linux /proc/net/route prints __be32 in host byte order (%08X), so to_ne_bytes()
+        // recovers network-order octets on both little-endian (ARMv7/x86_64) and big-endian Linux.
+        let gw_ip = Ipv4Addr::from(gw_raw.to_ne_bytes());
+        if gw_ip.is_unspecified() {
+            continue;
+        }
+        let metric = metric_str.parse::<u32>().unwrap_or(u32::MAX);
+        if best.map(|(m, _)| metric < m).unwrap_or(true) {
+            best = Some((metric, gw_ip));
+        }
+    }
+    best.map(|(_, ip)| ip)
 }
 
 async fn inspect_igd_description(
     location: &str,
+    peer_v4: Option<Ipv4Addr>,
     timeout: Duration,
 ) -> Result<DiscoveredGateway, String> {
     let loc_url = ParsedHttpUrl::parse(location)?;
@@ -904,6 +1061,9 @@ async fn inspect_igd_description(
         ));
     }
     let xml = String::from_utf8_lossy(&body);
+    let friendly_name = extract_xml_tag_ci(&xml, "friendlyName")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let base_url = extract_xml_tag_ci(&xml, "URLBase")
         .and_then(|u| ParsedHttpUrl::parse(u.trim()).ok())
         .unwrap_or_else(|| loc_url.clone());
@@ -912,12 +1072,16 @@ async fn inspect_igd_description(
         .ok_or_else(|| format!("no WANIPConnection/WANPPPConnection service in {location}"))?;
 
     let parsed_control = base_url.resolve_relative(&raw_control_url)?;
+    let gateway_ip = parsed_control.host.parse::<Ipv4Addr>().ok().or(peer_v4);
     let lan_ip = detect_lan_ip_for_gateway(&parsed_control.host, parsed_control.port)?;
 
     Ok(DiscoveredGateway {
         control_url: parsed_control.as_url_string(),
         service_type,
         lan_ip,
+        gateway_ip,
+        friendly_name,
+        wan_ip: None,
         parsed_control,
     })
 }
@@ -1437,5 +1601,82 @@ mod tests {
         let (st, ctrl) = extract_wan_service(igd_xml).unwrap();
         assert_eq!(st, "urn:schemas-upnp-org:service:WANPPPConnection:1");
         assert_eq!(ctrl, "/ctl/PPP");
+    }
+
+    #[test]
+    fn parse_linux_proc_net_route_default_gateway_picks_lowest_metric() {
+        // E901A8C0 on little-endian = 192.168.1.233; 9901A8C0 = 192.168.1.153
+        let expected_primary = Ipv4Addr::from(0xE901_A8C0u32.to_ne_bytes());
+        let proc_route = "\
+Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth0\t00000000\t9901A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth0\t00000000\tE901A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0
+eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            parse_linux_proc_net_route_default_gateway(proc_route),
+            Some(expected_primary)
+        );
+        assert_eq!(
+            parse_linux_proc_net_route_default_gateway("Iface\tDestination\tGateway\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn select_best_gateway_prefers_default_route_and_public_wan() {
+        let make_gw = |name: &str, gw_ip: Ipv4Addr, wan_ip: Option<Ipv4Addr>| DiscoveredGateway {
+            control_url: format!("http://{gw_ip}:1900/ctl"),
+            service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+            lan_ip: Ipv4Addr::new(192, 168, 1, 23),
+            gateway_ip: Some(gw_ip),
+            friendly_name: Some(name.into()),
+            wan_ip,
+            parsed_control: ParsedHttpUrl {
+                host: gw_ip.to_string(),
+                port: 1900,
+                path: "/ctl".into(),
+            },
+        };
+
+        let secondary_ap = make_gw(
+            "TL-WDR7660",
+            Ipv4Addr::new(192, 168, 1, 153),
+            Some(Ipv4Addr::new(192, 168, 1, 153)),
+        );
+        let main_router = make_gw(
+            "R6400",
+            Ipv4Addr::new(192, 168, 1, 233),
+            Some(Ipv4Addr::new(183, 34, 160, 163)),
+        );
+
+        // Even when secondary AP replies first, default gateway + public WAN wins
+        let chosen = select_best_gateway(
+            vec![secondary_ap.clone(), main_router.clone()],
+            Some(Ipv4Addr::new(192, 168, 1, 233)),
+        )
+        .unwrap();
+        assert_eq!(chosen.gateway_ip, Some(Ipv4Addr::new(192, 168, 1, 233)));
+
+        // Even without OS default route info (e.g. non-Linux), public WAN beats private RFC1918 AP
+        let chosen_no_route =
+            select_best_gateway(vec![secondary_ap.clone(), main_router], None).unwrap();
+        assert_eq!(
+            chosen_no_route.gateway_ip,
+            Some(Ipv4Addr::new(192, 168, 1, 233))
+        );
+
+        // When default gateway is behind CGNAT, still prefer actual default gateway over unrelated AP
+        let cgnat_main = make_gw(
+            "MainCGNAT",
+            Ipv4Addr::new(192, 168, 1, 1),
+            Some(Ipv4Addr::new(100, 64, 1, 2)),
+        );
+        let chosen_cgnat = select_best_gateway(
+            vec![secondary_ap, cgnat_main],
+            Some(Ipv4Addr::new(192, 168, 1, 1)),
+        )
+        .unwrap();
+        assert_eq!(chosen_cgnat.gateway_ip, Some(Ipv4Addr::new(192, 168, 1, 1)));
     }
 }

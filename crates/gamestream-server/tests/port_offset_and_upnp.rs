@@ -149,6 +149,8 @@ impl MockIgdGateway {
             ssdp_target: self.ssdp_addr,
             ssdp_bind_ip: Ipv4Addr::LOCALHOST,
             discovery_timeout: Duration::from_millis(400),
+            multi_gateway_collect_window: Duration::from_millis(60),
+            preferred_gateway_ip: None,
             http_timeout: Duration::from_secs(2),
             lease_duration_secs: 2,
             verify_interval: Duration::from_millis(120),
@@ -1144,4 +1146,159 @@ async fn upnp_unavailable_gateway_keeps_lan_server_healthy_and_permanent_lease_f
     assert!(mock_ppp.state.lock().unwrap().mappings.is_empty());
     mock_ppp.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp_dir_b);
+}
+
+#[tokio::test]
+async fn upnp_multi_igd_prefers_public_main_router_over_fast_private_ap() {
+    // Simulate a real home LAN with TWO IGDs responding to the same SSDP search:
+    // 1. Secondary AP (RFC1918 WAN IP 192.168.1.153) replies immediately
+    // 2. Main router (Public WAN IP 93.184.216.34) replies 40ms later
+    let ssdp_sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let ssdp_addr = match ssdp_sock.local_addr().unwrap() {
+        SocketAddr::V4(v4) => v4,
+        _ => unreachable!(),
+    };
+
+    let ap_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let ap_port = ap_listener.local_addr().unwrap().port();
+    let main_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let main_port = main_listener.local_addr().unwrap().port();
+
+    let ap_state = Arc::new(StdMutex::new(MockIgdState {
+        wan_ip: "192.168.1.153".into(),
+        service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+        ..Default::default()
+    }));
+    let main_state = Arc::new(StdMutex::new(MockIgdState {
+        wan_ip: "93.184.216.34".into(),
+        service_type: "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+        ..Default::default()
+    }));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks = Vec::new();
+
+    // Dual-reply SSDP responder: fast bogus AP first, real main router 40ms later
+    {
+        let mut rx = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    res = ssdp_sock.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = res else { continue; };
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("M-SEARCH") {
+                            let ap_reply = format!(
+                                "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{ap_port}/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+                            );
+                            let _ = ssdp_sock.send_to(ap_reply.as_bytes(), peer).await;
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            let main_reply = format!(
+                                "HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:{main_port}/rootDesc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+                            );
+                            let _ = ssdp_sock.send_to(main_reply.as_bytes(), peer).await;
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    for (listener, st_arc) in [
+        (ap_listener, ap_state.clone()),
+        (main_listener, main_state.clone()),
+    ] {
+        let mut rx = shutdown_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    res = listener.accept() => {
+                        let Ok((stream, _)) = res else { continue; };
+                        let s = st_arc.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_mock_igd_http(stream, s).await;
+                        });
+                    }
+                }
+            }
+        }));
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("gs_multi_igd_{}", uuid::Uuid::new_v4()));
+    let cfg = ServerConfig {
+        hostname: "PicoKVM-MultiIGD".into(),
+        bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        advertise_ip: Some(Ipv4Addr::LOCALHOST),
+        http_port: 0,
+        https_port: 0,
+        rtsp_port: 0,
+        video_port: 0,
+        control_port: 0,
+        audio_port: 0,
+        upnp: true,
+        mdns_enabled: false,
+        data_dir: tmp_dir.clone(),
+        ..Default::default()
+    };
+    let opts = UpnpOptions {
+        ssdp_target: ssdp_addr,
+        ssdp_bind_ip: Ipv4Addr::LOCALHOST,
+        discovery_timeout: Duration::from_millis(600),
+        multi_gateway_collect_window: Duration::from_millis(200),
+        preferred_gateway_ip: None,
+        http_timeout: Duration::from_secs(2),
+        lease_duration_secs: 60,
+        verify_interval: Duration::from_secs(10),
+        ..UpnpOptions::default()
+    };
+
+    let handle = start_server_with_upnp_options(cfg, Arc::new(TestBackendFactory::default()), opts)
+        .await
+        .unwrap();
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl {
+        if handle.state.upnp_status.snapshot().state == "mapped" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    let snap = handle.state.upnp_status.snapshot();
+    assert_eq!(snap.state, "mapped");
+    assert_eq!(snap.wan_ip.as_deref(), Some("93.184.216.34"));
+    assert_eq!(snap.wan_ip_kind, Some(WanIpKind::Public));
+    assert!(
+        snap.gateway_control_url
+            .as_deref()
+            .unwrap_or("")
+            .contains(&format!(":{main_port}/")),
+        "expected main router port {main_port}, got {:?}",
+        snap.gateway_control_url
+    );
+    // Secondary AP must NOT receive any port mappings
+    assert_eq!(ap_state.lock().unwrap().add_calls, 0);
+    assert!(ap_state.lock().unwrap().mappings.is_empty());
+    // Main router must hold all 7 GameStream port mappings
+    assert_eq!(main_state.lock().unwrap().mappings.len(), 7);
+
+    let (_, xml) = http_get_with_host(handle.ports().http, "127.0.0.1", "/serverinfo").await;
+    assert_eq!(extract_xml_tag(&xml, "ExternalIP"), Some("93.184.216.34"));
+
+    handle.shutdown().await;
+    assert!(main_state.lock().unwrap().mappings.is_empty());
+    let _ = shutdown_tx.send(true);
+    for t in tasks {
+        let _ = t.await;
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
