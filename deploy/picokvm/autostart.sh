@@ -117,6 +117,22 @@ do_boot() {
         if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
             if "${SCRIPT_DIR}/usb-gamepad.sh" enable; then
                 log "USB HID gamepad enabled (uevent storm prevented)."
+                # One-shot post-BLE-wake A tap: if ./wake just woke Switch 2 from sleep,
+                # tap A once right after USB enumeration (~6-8s after wake) so Switch 2
+                # dismisses the wake prompt and stays awake in the Home menu.
+                wake_marker="${SCRIPT_DIR}/data/wake_pending_tap_a"
+                if [ -f "$wake_marker" ]; then
+                    udc_state="$(cat "/sys/class/udc/${cur_udc}/state" 2>/dev/null || echo unknown)"
+                    rm -f "$wake_marker"
+                    sync
+                    if [ "$udc_state" = "configured" ] && [ -x "${SCRIPT_DIR}/wake" ]; then
+                        log "Post-BLE-wake marker detected with UDC=configured; tapping A once to keep Switch 2 awake..."
+                        sleep 1.5
+                        "${SCRIPT_DIR}/wake" a || log "WARNING: post-wake A tap failed (non-fatal)."
+                    else
+                        log "Cleared stale post-BLE-wake marker (UDC state=${udc_state})."
+                    fi
+                fi
             else
                 log "WARNING: usb-gamepad.sh enable failed; continuing boot sequence."
             fi

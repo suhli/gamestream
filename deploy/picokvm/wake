@@ -21,6 +21,7 @@ set -eu
 HIDG_DEV="${GAMESTREAM_HIDG_DEV:-/run/gamestream/hidg-gamepad}"
 WRITE_TIMEOUT_SECS="${WAKE_WRITE_TIMEOUT_SECS:-1}"
 WAKER_CONF="${GAMESTREAM_WAKER_CONF:-/userdata/gamestream/data/waker.conf}"
+WAKE_PENDING_MARKER="${GAMESTREAM_WAKE_MARKER:-/userdata/gamestream/data/wake_pending_tap_a}"
 DISCOVERY_UDP_PORT="${WAKE_DISCOVERY_PORT:-47995}"
 
 # 8-byte Switch-compatible HORI Pokken wired HID reports (POSIX octal for BusyBox ash):
@@ -215,10 +216,18 @@ cmd_ble_wake() {
         echo "ERROR: No paired ESP32 BLE Waker. Run '$0 pair' first." >&2
         exit 1
     fi
+    # Record a one-shot marker so autostart.sh taps A once right after Switch 2 wakes and
+    # re-enumerates USB HID (~6-8s), keeping Switch 2 from sleeping back on the wake prompt.
+    mkdir -p "$(dirname "$WAKE_PENDING_MARKER")"
+    umask 077
+    printf '1\n' > "$WAKE_PENDING_MARKER"
+    sync
+
     echo "Sending BLE wake command to ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
     resp="$(curl -fsS --connect-timeout 3 --max-time 6 -X POST \
         -H "X-Wake-Token: ${WAKER_TOKEN}" \
         "http://${WAKER_HOST}:${WAKER_PORT}/wake" 2>&1)" || {
+        rm -f "$WAKE_PENDING_MARKER"
         echo "ERROR: BLE wake request failed: ${resp}" >&2
         exit 1
     }
