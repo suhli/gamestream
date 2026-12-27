@@ -64,6 +64,28 @@ has_lan_ipv4() {
     return 1
 }
 
+start_tailscale_if_configured() {
+    ts_state="/userdata/tailscale/tailscaled.state"
+    ts_sock="/run/tailscale/tailscaled.sock"
+    ts_log="/run/tailscale/tailscaled.log"
+
+    if [ ! -x /usr/bin/tailscaled ] || [ ! -s "$ts_state" ]; then
+        return 0
+    fi
+    if pidof tailscaled >/dev/null 2>&1; then
+        log "tailscaled already running (PID $(pidof tailscaled))."
+        return 0
+    fi
+
+    mkdir -p /run/tailscale
+    log "Starting tailscaled (state=${ts_state}, GOMEMLIMIT=32MiB)..."
+    GOGC=20 GOMEMLIMIT=32MiB nohup /usr/bin/tailscaled \
+        --state="$ts_state" \
+        --socket="$ts_sock" \
+        --port=41641 \
+        >"$ts_log" 2>&1 </dev/null &
+}
+
 do_boot() {
     ensure_runtime_dir
     if [ -f "$DISABLE_FLAG" ]; then
@@ -129,6 +151,9 @@ do_boot() {
     if ! has_lan_ipv4; then
         log "WARNING: eth0 has no IPv4 yet after 25s; starting streamd anyway (bound to 0.0.0.0)."
     fi
+
+    # 3b. If Tailscale/Headscale state exists in /userdata/tailscale, launch tailscaled asynchronously.
+    start_tailscale_if_configured
 
     # 4. Re-assert Switch HID gadget (idempotent) and launch streamd.
     if [ -x "${SCRIPT_DIR}/start.sh" ]; then
@@ -226,6 +251,12 @@ do_status() {
         echo "streamd PID : $(grep '^PID=' "${RUNTIME_DIR}/streamd.pid" 2>/dev/null | cut -d= -f2 || echo unknown)"
     else
         echo "streamd PID : not running"
+    fi
+    if pidof tailscaled >/dev/null 2>&1; then
+        ts_ip="$(/usr/bin/tailscale --socket=/run/tailscale/tailscaled.sock ip -4 2>/dev/null | head -n 1 || true)"
+        echo "tailscaled  : PID $(pidof tailscaled) (IP: ${ts_ip:-connecting})"
+    elif [ -s /userdata/tailscale/tailscaled.state ]; then
+        echo "tailscaled  : not running (state present; will auto-start on boot)"
     fi
     if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
         "${SCRIPT_DIR}/usb-gamepad.sh" status

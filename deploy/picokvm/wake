@@ -1,0 +1,374 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Switch 2 Remote Wake & Bypass Input Helper for Luckfox PicoKVM.
+#
+# Integrates with the paired ESP32 BLE Waker (`firmware/esp32-ns2-waker`) for waking a
+# sleeping Nintendo Switch 2 over BLE, plus direct USB HID gamepad injection once awake.
+#
+# Usage:
+#   ./wake              # Trigger BLE wake via paired ESP32 (falls back to USB HOME if unpaired)
+#   ./wake ble          # Trigger BLE wake via paired ESP32 and wait for Switch 2 USB UDC wake
+#   ./wake pair [ip]    # Discover ESP32 UDP broadcast on LAN (or use explicit IP) and pair
+#   ./wake learn        # Enter ESP32 BLE learn mode to capture paired Joy-Con 2 / Pro 2 HOME packet
+#   ./wake unpair       # Unpair ESP32 waker cleanly
+#   ./wake home         # Press USB HID HOME button (only when Switch 2 is already awake)
+#   ./wake unlock       # Press USB HID HOME + tap A three times (pass lock screen)
+#   ./wake a|b|plus     # Press single USB HID button
+#   ./wake status       # Show USB UDC state and paired ESP32 BLE waker status
+
+set -eu
+
+HIDG_DEV="${GAMESTREAM_HIDG_DEV:-/run/gamestream/hidg-gamepad}"
+WRITE_TIMEOUT_SECS="${WAKE_WRITE_TIMEOUT_SECS:-1}"
+WAKER_CONF="${GAMESTREAM_WAKER_CONF:-/userdata/gamestream/data/waker.conf}"
+DISCOVERY_UDP_PORT="${WAKE_DISCOVERY_PORT:-47995}"
+
+# 8-byte Switch-compatible HORI Pokken wired HID reports (POSIX octal for BusyBox ash):
+REPORT_NEUTRAL='\000\000\010\200\200\200\200\000'
+REPORT_HOME='\000\020\010\200\200\200\200\000'   # bit 12 (0x1000)
+REPORT_A='\004\000\010\200\200\200\200\000'      # bit 2  (0x0004)
+REPORT_B='\002\000\010\200\200\200\200\000'      # bit 1  (0x0002)
+REPORT_PLUS='\000\002\010\200\200\200\200\000'   # bit 9  (0x0200)
+
+detect_udc_state() {
+    for d in /sys/class/udc/*; do
+        [ -d "$d" ] || continue
+        name="$(basename "$d")"
+        state="$(cat "$d/state" 2>/dev/null || echo unknown)"
+        speed="$(cat "$d/current_speed" 2>/dev/null || echo unknown)"
+        echo "${name}: ${state} (${speed})"
+        return 0
+    done
+    echo "none"
+    return 1
+}
+
+udc_is_configured() {
+    for d in /sys/class/udc/*; do
+        [ -d "$d" ] || continue
+        [ "$(cat "$d/state" 2>/dev/null || true)" = "configured" ] && return 0
+    done
+    return 1
+}
+
+json_extract_str() {
+    # Usage: json_extract_str "$json" "key"
+    printf '%s' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+json_extract_val() {
+    # Usage: json_extract_val "$json" "key" (for bool/number)
+    printf '%s' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*\([a-zA-Z0-9._-]*\).*/\1/p'
+}
+
+load_waker_conf() {
+    WAKER_HOST=""
+    WAKER_PORT="80"
+    WAKER_TOKEN=""
+    WAKER_ID=""
+    if [ -f "$WAKER_CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$WAKER_CONF"
+        [ -n "$WAKER_HOST" ] && [ -n "$WAKER_TOKEN" ] && return 0
+    fi
+    return 1
+}
+
+discover_esp32_beacon() {
+    if ! command -v socat >/dev/null 2>&1; then
+        echo "ERROR: socat not installed; pass ESP32 IP manually: $0 pair <ESP32_IP>" >&2
+        return 1
+    fi
+    echo "Listening for ESP32 BLE Waker broadcast on UDP ${DISCOVERY_UDP_PORT} (up to 12s)..." >&2
+    # Send an active broadcast probe too in case ESP32 is already in slower beacon interval
+    printf 'DISCOVER_NS2_WAKER' | timeout 1 socat -T 1 - "UDP4-DATAGRAM:255.255.255.255:${DISCOVERY_UDP_PORT},broadcast" >/dev/null 2>&1 || true
+
+    line="$(timeout 12 socat -u "UDP4-RECV:${DISCOVERY_UDP_PORT},reuseaddr" STDOUT 2>/dev/null | grep -m 1 'gamestream-ns2-waker' || true)"
+    if [ -z "$line" ]; then
+        echo "ERROR: No ESP32 BLE Waker broadcast received within 12s." >&2
+        echo "Check ESP32 Wi-Fi connection, or pass IP directly: $0 pair <ESP32_IP>" >&2
+        return 1
+    fi
+    printf '%s\n' "$line"
+}
+
+cmd_pair() {
+    explicit_ip="${1:-}"
+    if [ -n "$explicit_ip" ]; then
+        ip="$explicit_ip"
+        port="80"
+        dev_id="manual"
+    else
+        beacon="$(discover_esp32_beacon)" || exit 1
+        ip="$(json_extract_str "$beacon" "ip")"
+        port="$(json_extract_val "$beacon" "port")"
+        dev_id="$(json_extract_str "$beacon" "id")"
+        [ -n "$port" ] || port="80"
+        if [ -z "$ip" ]; then
+            echo "ERROR: Failed to parse IP from beacon: $beacon" >&2
+            exit 1
+        fi
+        echo "Discovered ESP32 BLE Waker: id=${dev_id} ip=${ip}:${port}"
+    fi
+
+    token="$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    if [ "${#token}" -lt 32 ]; then
+        token="$(date +%s)$$"
+    fi
+    my_host="$(hostname 2>/dev/null || echo picokvm)"
+
+    resp="$(curl -fsS --connect-timeout 3 --max-time 6 -X POST \
+        "http://${ip}:${port}/pair" \
+        --data-urlencode "token=${token}" \
+        --data-urlencode "host=${my_host}" 2>&1)" || {
+        echo "ERROR: Pairing with http://${ip}:${port}/pair failed: ${resp}" >&2
+        exit 1
+    }
+
+    dev_id_resp="$(json_extract_str "$resp" "id")"
+    [ -n "$dev_id_resp" ] && dev_id="$dev_id_resp"
+    learned="$(json_extract_val "$resp" "learned")"
+
+    mkdir -p "$(dirname "$WAKER_CONF")"
+    umask 077
+    {
+        printf 'WAKER_ID=%s\n' "$dev_id"
+        printf 'WAKER_HOST=%s\n' "$ip"
+        printf 'WAKER_PORT=%s\n' "$port"
+        printf 'WAKER_TOKEN=%s\n' "$token"
+    } > "${WAKER_CONF}.tmp"
+    chmod 0600 "${WAKER_CONF}.tmp"
+    mv -f "${WAKER_CONF}.tmp" "$WAKER_CONF"
+    sync
+
+    echo "Paired successfully with ESP32 BLE Waker!"
+    echo "  Device ID : ${dev_id}"
+    echo "  Address   : http://${ip}:${port}"
+    echo "  Learned   : ${learned:-false}"
+    echo "  Saved to  : ${WAKER_CONF}"
+    if [ "$learned" != "true" ]; then
+        echo "Next step: run '$0 learn' and press HOME on your paired Joy-Con 2 / Pro 2 once."
+    fi
+}
+
+cmd_unpair() {
+    if ! load_waker_conf; then
+        echo "No paired ESP32 BLE Waker configured (${WAKER_CONF} missing)."
+        exit 0
+    fi
+    curl -fsS --connect-timeout 3 --max-time 5 -X POST \
+        -H "X-Wake-Token: ${WAKER_TOKEN}" \
+        "http://${WAKER_HOST}:${WAKER_PORT}/unpair" >/dev/null 2>&1 || true
+    rm -f "$WAKER_CONF"
+    sync
+    echo "Unpaired ESP32 BLE Waker (${WAKER_HOST})."
+}
+
+cmd_learn() {
+    if ! load_waker_conf; then
+        echo "ERROR: No paired ESP32 BLE Waker. Run '$0 pair' first." >&2
+        exit 1
+    fi
+    echo "Starting BLE learn mode on ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
+    curl -fsS --connect-timeout 3 --max-time 6 -X POST \
+        -H "X-Wake-Token: ${WAKER_TOKEN}" \
+        "http://${WAKER_HOST}:${WAKER_PORT}/learn?seconds=30" >/dev/null || {
+        echo "ERROR: Failed to trigger /learn on http://${WAKER_HOST}:${WAKER_PORT}" >&2
+        exit 1
+    }
+    echo ">>> 请在 30 秒内按一下已配对这台 NS2 的 Joy-Con 2 或 Pro 2 手柄的 HOME 键 <<<"
+    i=0
+    while [ "$i" -lt 35 ]; do
+        sleep 1
+        st="$(curl -fsS --connect-timeout 2 --max-time 3 "http://${WAKER_HOST}:${WAKER_PORT}/status" 2>/dev/null || true)"
+        if [ -z "$st" ]; then
+            # ESP32 reboots for ~1s immediately after saving learned MAC to apply BT address
+            i=$((i + 1))
+            continue
+        fi
+        learned="$(json_extract_val "$st" "learned")"
+        learning="$(json_extract_val "$st" "learning")"
+        if [ "$learned" = "true" ] && [ "$learning" = "false" ]; then
+            cmac="$(json_extract_str "$st" "controller_mac")"
+            bmac="$(json_extract_str "$st" "bt_mac_active")"
+            adv="$(json_extract_str "$st" "adv_hex")"
+            echo "Learn SUCCESS!"
+            echo "  Controller MAC : ${cmac}"
+            echo "  Active BT MAC  : ${bmac}"
+            echo "  Wake Adv Hex   : ${adv}"
+            exit 0
+        fi
+        if [ "$learning" = "false" ] && [ "$i" -ge 3 ]; then
+            break
+        fi
+        i=$((i + 1))
+    done
+    echo "ERROR: Timed out waiting for Switch 2 BLE wake packet. Ensure NS2 is asleep and press HOME on paired Joy-Con 2 / Pro 2." >&2
+    exit 1
+}
+
+cmd_ble_wake() {
+    wait_udc=0
+    [ "${1:-}" = "--wait" ] && wait_udc=1
+
+    if ! load_waker_conf; then
+        echo "ERROR: No paired ESP32 BLE Waker. Run '$0 pair' first." >&2
+        exit 1
+    fi
+    echo "Sending BLE wake command to ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
+    resp="$(curl -fsS --connect-timeout 3 --max-time 6 -X POST \
+        -H "X-Wake-Token: ${WAKER_TOKEN}" \
+        "http://${WAKER_HOST}:${WAKER_PORT}/wake" 2>&1)" || {
+        echo "ERROR: BLE wake request failed: ${resp}" >&2
+        exit 1
+    }
+    cmac="$(json_extract_str "$resp" "controller_mac")"
+    echo "Wake command accepted! ESP32 is broadcasting Switch 2 BLE wake burst (MAC=${cmac})."
+
+    if [ "$wait_udc" -eq 1 ]; then
+        w=0
+        while [ "$w" -lt 20 ]; do
+            if udc_is_configured; then
+                echo "Switch 2 AWAKE! USB UDC is now configured ($(detect_udc_state))."
+                exit 0
+            fi
+            sleep 0.5
+            w=$((w + 1))
+        done
+        echo "BLE wake burst sent (current UDC: $(detect_udc_state || echo unknown))."
+    else
+        echo "Note: Wait ~15s for Switch 2 to wake and PicoKVM streamd to come ready, then connect Moonlight."
+    fi
+}
+
+show_status() {
+    echo "UDC    : $(detect_udc_state || echo none)"
+    if [ -L "$HIDG_DEV" ]; then
+        echo "HID    : ${HIDG_DEV} -> $(readlink "$HIDG_DEV" 2>/dev/null || echo broken)"
+    elif [ -c "$HIDG_DEV" ]; then
+        echo "HID    : ${HIDG_DEV}"
+    else
+        echo "HID    : missing (${HIDG_DEV})"
+    fi
+    if load_waker_conf; then
+        echo "Waker  : paired (${WAKER_ID} @ http://${WAKER_HOST}:${WAKER_PORT})"
+        st="$(curl -fsS --connect-timeout 2 --max-time 3 "http://${WAKER_HOST}:${WAKER_PORT}/status" 2>/dev/null || true)"
+        if [ -n "$st" ]; then
+            echo "  Online   : yes (rssi=$(json_extract_val "$st" "rssi") dBm)"
+            echo "  Learned  : $(json_extract_val "$st" "learned") (ctrl=$(json_extract_str "$st" "controller_mac"), active_bt=$(json_extract_str "$st" "bt_mac_active"))"
+        else
+            echo "  Online   : unreachable"
+        fi
+    else
+        echo "Waker  : not paired (run '$0 pair')"
+    fi
+}
+
+require_hidg() {
+    if [ ! -c "$HIDG_DEV" ]; then
+        echo "ERROR: USB HID gamepad device not found: $HIDG_DEV" >&2
+        echo "Run /userdata/gamestream/usb-gamepad.sh enable first." >&2
+        exit 1
+    fi
+}
+
+send_report() {
+    report_esc="$1"
+    if ! timeout "$WRITE_TIMEOUT_SECS" sh -c "printf '$report_esc' > '$HIDG_DEV'" 2>/dev/null; then
+        udc_info="$(detect_udc_state || echo unknown)"
+        echo "ERROR: HID write to $HIDG_DEV timed out or failed (UDC: $udc_info)." >&2
+        return 1
+    fi
+    return 0
+}
+
+send_neutral_burst() {
+    i=0
+    while [ "$i" -lt 3 ]; do
+        send_report "$REPORT_NEUTRAL" || return 1
+        usleep 20000 2>/dev/null || sleep 0.02
+        i=$((i + 1))
+    done
+}
+
+press_button() {
+    label="$1"
+    report_esc="$2"
+    hold_steps="$3"
+
+    echo "Sending USB HID ${label} to ${HIDG_DEV} (UDC: $(detect_udc_state || echo unknown))..."
+    trap 'send_neutral_burst >/dev/null 2>&1 || true' INT TERM
+
+    step=0
+    while [ "$step" -lt "$hold_steps" ]; do
+        send_report "$report_esc" || return 1
+        usleep 50000 2>/dev/null || sleep 0.05
+        step=$((step + 1))
+    done
+
+    send_neutral_burst || return 1
+    trap - INT TERM
+    echo "Done: ${label} pressed and released cleanly."
+}
+
+CMD="${1:-auto}"
+case "$CMD" in
+    auto)
+        if load_waker_conf; then
+            shift || true
+            cmd_ble_wake "${1:-}"
+        else
+            require_hidg
+            press_button "HOME" "$REPORT_HOME" 7
+        fi
+        ;;
+    ble)
+        shift || true
+        cmd_ble_wake "${1:-}"
+        ;;
+    pair)
+        shift || true
+        cmd_pair "${1:-}"
+        ;;
+    unpair)
+        cmd_unpair
+        ;;
+    learn)
+        cmd_learn
+        ;;
+    home)
+        require_hidg
+        press_button "HOME" "$REPORT_HOME" 7
+        ;;
+    unlock)
+        require_hidg
+        press_button "HOME" "$REPORT_HOME" 7
+        sleep 1
+        for n in 1 2 3; do
+            press_button "A ($n/3)" "$REPORT_A" 3
+            usleep 200000 2>/dev/null || sleep 0.2
+        done
+        ;;
+    a|A)
+        require_hidg
+        press_button "A" "$REPORT_A" 3
+        ;;
+    b|B)
+        require_hidg
+        press_button "B" "$REPORT_B" 3
+        ;;
+    plus|start|+)
+        require_hidg
+        press_button "PLUS" "$REPORT_PLUS" 3
+        ;;
+    status)
+        show_status
+        ;;
+    -h|--help|help)
+        sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+        ;;
+    *)
+        echo "Usage: $0 [ble|pair [ip]|learn|unpair|home|unlock|a|b|plus|status]" >&2
+        exit 2
+        ;;
+esac

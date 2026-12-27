@@ -8,3 +8,4 @@ data/
 *.pem
 *.key
 paired_clients.json
+firmware/esp32-ns2-waker/wifi_secrets.h
