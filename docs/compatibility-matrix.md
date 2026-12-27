@@ -25,8 +25,9 @@
 
 | 能力项 | 协议规范细节 | 阶段 | 状态 |
 |---|---|---|---|
-| mDNS 服务广播 | `_nvstream._tcp.local.`（UDP `224.0.0.251:5353`），广播 SRV/A/PTR/TXT（空 TXT），端口默认 `47989` | Phase 1 | 实现并单元测试（真机局域网发现待真实 Moonlight 验证） |
-| HTTP `/serverinfo` | XML 响应，含 `hostname`、`appversion`、`GfeVersion`、`uniqueid`、`HttpsPort`、`ServerCodecModeSupport`、`SupportedDisplayMode`、`PairStatus`、`currentgame`、`state` | Phase 1 | 实现并测试 |
+| mDNS 服务广播 | `_nvstream._tcp.local.`（UDP `224.0.0.251:5353`），广播 SRV/A/PTR/TXT（空 TXT），端口为最终生效 HTTP 端口（`http_port + port_offset`，默认 `47989`） | Phase 1 | 实现并单元测试（支持非默认 `port_offset` SRV 广播） |
+| HTTP `/serverinfo` | XML 响应，含 `hostname`、`appversion`、`GfeVersion`、`uniqueid`、`HttpsPort`、`ExternalPort`、`LocalIP`、可选公网 `ExternalIP`（仅当 UPnP 获知可路由公网 IPv4 时返回）、`ServerCodecModeSupport`、`SupportedDisplayMode`、`PairStatus`、`currentgame`、`state` | Phase 1 | 实现并测试（支持 `port_offset` 自定义端口） |
+| 全局端口偏移与 UPnP IGD | 顶层 `port_offset`（默认 `0`）一次性偏移 6 个 GameStream 端口（不含 mDNS/管理口/SSDP）；`upnp = true` 时异步 SSDP 发现 `WANIPConnection`/`WANPPPConnection`、检查归属不抢占冲突端口、支持有限/永久租期续租、路由器重启恢复与退出清理 | Phase 2 | 实现并通过全套 Mock IGD 集成测试（真实路由器公网穿透待实机验证） |
 | HTTPS mTLS（端口 `47984`） | 自签名 RSA-2048 X.509 服务端证书；接受自签名客户端证书并在应用层校验客户端证书指纹与配对库匹配 | Phase 1 | 实现并测试 |
 | 5 阶段 PIN 配对 | Phase 1 `getservercert` -> Phase 2 `clientchallenge` -> Phase 3 `serverchallengeresp` -> Phase 4 `clientpairingsecret` -> Phase 5 HTTPS `pairchallenge`；`SHA-256` 派生 `AES-128-ECB` 密钥 + `RSASSA-PKCS1-v1_5 SHA-256` 签名/验签 + X.509 证书原始签名位参与哈希 | Phase 1 | 实现并端到端加密测试 |
 | 配对持久化与撤销 | JSON/文件持久化客户端 `uniqueid`、证书 PEM 与指纹；支持 `/unpair` 及撤销授权 | Phase 1 | 实现并测试 |

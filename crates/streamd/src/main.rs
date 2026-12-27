@@ -79,6 +79,14 @@ struct Cli {
     #[arg(long)]
     rtsp_port: Option<u16>,
 
+    /// Global non-negative port offset applied to all GameStream ports (default: 0).
+    #[arg(long)]
+    port_offset: Option<u16>,
+
+    /// Enable automatic UPnP IGD port mapping for GameStream WAN access.
+    #[arg(long)]
+    upnp: bool,
+
     /// Optional management HTTP API port (disabled by default).
     #[arg(long)]
     mgmt_port: Option<u16>,
@@ -189,6 +197,12 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     if let Some(p) = cli.rtsp_port {
         cfg.rtsp_port = p;
     }
+    if let Some(off) = cli.port_offset {
+        cfg.port_offset = off;
+    }
+    if cli.upnp {
+        cfg.upnp = true;
+    }
     if let Some(p) = cli.mgmt_port {
         cfg.management_port = Some(p);
     }
@@ -265,6 +279,8 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
         video_source = %cfg.video.source,
         audio_source = %cfg.audio.source,
         input_sink = %cfg.input.sink,
+        port_offset = cfg.port_offset,
+        upnp = cfg.upnp,
         "starting streamd"
     );
 

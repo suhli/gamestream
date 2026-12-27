@@ -9,6 +9,7 @@ pub mod pipeline;
 pub mod rtsp_server;
 pub mod session;
 pub mod tls;
+pub mod upnp;
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -35,10 +36,11 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
-pub use config::ServerConfig;
+pub use config::{EffectivePorts, ServerConfig};
 pub use metrics::{MetricsSnapshot, RuntimeMetrics};
 pub use nvhttp::PinBroker;
 pub use session::{ActiveSession, SessionManager, SessionPhase, SessionStatusSummary};
+pub use upnp::{UpnpOptions, UpnpStatusHandle, UpnpStatusSnapshot, WanIpKind};
 
 use crate::pipeline::{activate_streaming_pipeline, prepare_video_producer, RunningPipeline};
 
@@ -48,6 +50,7 @@ pub struct BoundPorts {
     pub http: u16,
     pub https: u16,
     pub rtsp: u16,
+    pub rtsp_udp: Option<u16>,
     pub video: u16,
     pub control: u16,
     pub audio: u16,
@@ -318,6 +321,7 @@ pub struct ServerState {
     pub pin_broker: PinBroker,
     pub sessions: Arc<Mutex<SessionManager>>,
     pub metrics: Arc<RuntimeMetrics>,
+    pub upnp_status: UpnpStatusHandle,
     pub backend_factory: Arc<dyn BackendFactory>,
     video_sock: Arc<UdpSocket>,
     audio_sock: Arc<UdpSocket>,
@@ -594,6 +598,18 @@ pub async fn start_server(
     config: ServerConfig,
     backend_factory: Arc<dyn BackendFactory>,
 ) -> Result<ServerHandle, String> {
+    start_server_with_upnp_options(config, backend_factory, UpnpOptions::default()).await
+}
+
+/// Start a complete GameStream server with custom UPnP runtime options (used by Mock IGD tests).
+pub async fn start_server_with_upnp_options(
+    config: ServerConfig,
+    backend_factory: Arc<dyn BackendFactory>,
+    upnp_options: UpnpOptions,
+) -> Result<ServerHandle, String> {
+    // Resolve and validate port_offset exactly ONCE here (never mutates raw config ports).
+    let effective_ports = config.resolve_effective_ports()?;
+
     fs::create_dir_all(&config.data_dir).map_err(|e| {
         format!(
             "failed to create data_dir {}: {e}",
@@ -611,19 +627,19 @@ pub async fn start_server(
     let tls_acceptor = TlsAcceptor::from(tls_cfg);
 
     let bind_ip = config.bind_addr;
-    let http_listener = TcpListener::bind(SocketAddr::new(bind_ip, config.http_port))
+    let http_listener = TcpListener::bind(SocketAddr::new(bind_ip, effective_ports.http))
         .await
-        .map_err(|e| format!("bind HTTP port {}: {e}", config.http_port))?;
-    let https_listener = TcpListener::bind(SocketAddr::new(bind_ip, config.https_port))
+        .map_err(|e| format!("bind HTTP port {}: {e}", effective_ports.http))?;
+    let https_listener = TcpListener::bind(SocketAddr::new(bind_ip, effective_ports.https))
         .await
-        .map_err(|e| format!("bind HTTPS port {}: {e}", config.https_port))?;
-    let rtsp_listener = TcpListener::bind(SocketAddr::new(bind_ip, config.rtsp_port))
+        .map_err(|e| format!("bind HTTPS port {}: {e}", effective_ports.https))?;
+    let rtsp_listener = TcpListener::bind(SocketAddr::new(bind_ip, effective_ports.rtsp))
         .await
-        .map_err(|e| format!("bind RTSP TCP port {}: {e}", config.rtsp_port))?;
+        .map_err(|e| format!("bind RTSP TCP port {}: {e}", effective_ports.rtsp))?;
     let rtsp_bound_port = rtsp_listener.local_addr().unwrap().port();
     let rtsp_udp_sock = match UdpSocket::bind(SocketAddr::new(bind_ip, rtsp_bound_port)).await {
         Ok(sock) => Some(Arc::new(sock)),
-        Err(e) if config.rtsp_port == 0 => {
+        Err(e) if effective_ports.rtsp == 0 => {
             warn!(
                 port = rtsp_bound_port,
                 error = %e,
@@ -637,19 +653,19 @@ pub async fn start_server(
     };
 
     let video_sock = Arc::new(
-        UdpSocket::bind(SocketAddr::new(bind_ip, config.video_port))
+        UdpSocket::bind(SocketAddr::new(bind_ip, effective_ports.video))
             .await
-            .map_err(|e| format!("bind video UDP port {}: {e}", config.video_port))?,
+            .map_err(|e| format!("bind video UDP port {}: {e}", effective_ports.video))?,
     );
     let control_sock = Arc::new(
-        UdpSocket::bind(SocketAddr::new(bind_ip, config.control_port))
+        UdpSocket::bind(SocketAddr::new(bind_ip, effective_ports.control))
             .await
-            .map_err(|e| format!("bind control UDP port {}: {e}", config.control_port))?,
+            .map_err(|e| format!("bind control UDP port {}: {e}", effective_ports.control))?,
     );
     let audio_sock = Arc::new(
-        UdpSocket::bind(SocketAddr::new(bind_ip, config.audio_port))
+        UdpSocket::bind(SocketAddr::new(bind_ip, effective_ports.audio))
             .await
-            .map_err(|e| format!("bind audio UDP port {}: {e}", config.audio_port))?,
+            .map_err(|e| format!("bind audio UDP port {}: {e}", effective_ports.audio))?,
     );
 
     let mgmt_listener = match config.management_port {
@@ -670,6 +686,10 @@ pub async fn start_server(
         http: http_listener.local_addr().unwrap().port(),
         https: https_listener.local_addr().unwrap().port(),
         rtsp: rtsp_listener.local_addr().unwrap().port(),
+        rtsp_udp: rtsp_udp_sock
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.port()),
         video: video_sock.local_addr().unwrap().port(),
         control: control_sock.local_addr().unwrap().port(),
         audio: audio_sock.local_addr().unwrap().port(),
@@ -687,6 +707,7 @@ pub async fn start_server(
         config.session_timeout_secs,
     ))));
     let metrics = Arc::new(RuntimeMetrics::new());
+    let upnp_status = UpnpStatusHandle::new(config.upnp);
 
     let state = Arc::new(ServerState {
         config: config.clone(),
@@ -699,6 +720,7 @@ pub async fn start_server(
         pin_broker: PinBroker::new(),
         sessions,
         metrics,
+        upnp_status: upnp_status.clone(),
         backend_factory,
         video_sock,
         audio_sock,
@@ -759,6 +781,25 @@ pub async fn start_server(
         )));
     }
 
+    if config.upnp {
+        if !config.video.encrypt_video {
+            warn!(
+                "UPnP WAN mapping is enabled while `video.encrypt_video = false`: \
+                 pairing/HTTPS (mTLS), Control V2, and Audio remain encrypted, \
+                 but video RTP payloads are transmitted in plaintext. \
+                 For public internet streaming, consider setting `video.encrypt_video = true` \
+                 (note: AES-GCM video encryption adds CPU load on single-core Cortex-A7)."
+            );
+        }
+        tasks.push(tokio::spawn(upnp::run_upnp_service(
+            actual_ports,
+            config.hostname.clone(),
+            upnp_options,
+            upnp_status,
+            shutdown_rx.clone(),
+        )));
+    }
+
     // Optional periodic stats logging (OFF by default when stats_log_interval_secs == 0)
     if config.observability.stats_log_interval_secs > 0 {
         let st = state.clone();
@@ -792,9 +833,16 @@ pub async fn start_server(
     info!(
         hostname = %state.config.hostname,
         advertise_ip = %state.advertise_ip,
-        http = actual_ports.http,
-        https = actual_ports.https,
-        rtsp = actual_ports.rtsp,
+        port_offset = state.config.port_offset,
+        upnp = state.config.upnp,
+        https_tcp = actual_ports.https,
+        http_tcp = actual_ports.http,
+        rtsp_tcp = actual_ports.rtsp,
+        rtsp_udp = ?actual_ports.rtsp_udp,
+        video_udp = actual_ports.video,
+        control_udp = actual_ports.control,
+        audio_udp = actual_ports.audio,
+        management_tcp = ?actual_ports.management,
         "GameStream server ready"
     );
 

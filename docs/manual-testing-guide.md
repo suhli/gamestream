@@ -240,3 +240,53 @@ bash scripts/e2e-board-validate.sh h264 10
 - [PicoKVM 部署与原厂服务安全接管/恢复原理](picokvm-deployment.md)
 - [实机验证清单与指标延迟边界声明](hardware-validation.md)
 - [RV1106 双进程原生硬件架构与 IPC 设计](rv1106-architecture.md)
+
+---
+
+## 五、多设备共存（`port_offset`）与外网 UPnP IGD 映射指南
+
+当家庭局域网内同时存在 **Windows Sunshine（默认端口）** 与 **PicoKVM `streamd`** 且共用同一个家庭公网 IPv4 时，可通过全局 `port_offset` 与 `upnp` 实现互不干扰的外网同时访问，无需修改 Moonlight 官方客户端源码。
+
+### 5.1 多设备共存配置示例
+
+默认配置保持 `port_offset = 0`、`upnp = false`（仅局域网，不开放公网映射）。需要与 Sunshine 共存并启用外网访问时，在 `/userdata/gamestream/streamd.toml` 顶层配置：
+
+```toml
+port_offset = 1000
+upnp = true
+```
+
+生效端口对照（仅偏移 GameStream 端口；mDNS `5353`、本地 Management API、UPnP SSDP `1900` 不偏移）：
+
+| 功能 | 协议 | 默认端口 | `port_offset = 1000` 最终端口 |
+|---|---|---|---|
+| HTTPS (mTLS) | TCP | `47984` | `48984` |
+| HTTP (`/serverinfo` / `/pair`) | TCP | `47989` | `48989` |
+| Video | UDP | `47998` | `48998` |
+| Control (ENet) | UDP | `47999` | `48999` |
+| Audio | UDP | `48000` | `49000` |
+| RTSP | TCP / UDP | `48010` | `49010` |
+
+### 5.2 Moonlight 客户端连接方式
+
+- **局域网访问**：
+  - mDNS 自动发现（SRV 广播偏移后的 HTTP 端口 `48989`）；
+  - 或在 Moonlight 手动添加主机：`192.168.1.100:48989`（替换为开发板实际局域网 IP）。
+- **外网访问**：
+  - Windows PC（Sunshine）：`home.example.com:47989`
+  - PicoKVM（`streamd`）：`home.example.com:48989`
+- **已有配对与证书**：修改 `port_offset` 不会破坏 `/userdata/gamestream/data/` 中已保存的设备 UUID、RSA 证书与已配对客户端信任关系。
+
+### 5.3 UPnP、手动端口映射、双重 NAT 与 CGNAT 的区别与限制
+
+| 方式 / 网络拓扑 | 适用场景与特点 | 限制与注意事项 |
+|---|---|---|
+| **UPnP IGD 自动映射 (`upnp = true`)** | 家庭路由器开启 UPnP 后，`streamd` 启动后异步发现 `WANIPConnection`/`WANPPPConnection` 并自动映射上述 6~7 个 GameStream 端口，退出时仅清理自身创建的映射；映射前与清理前均校验归属，绝不覆盖或删除 Windows Sunshine 等其他设备映射 | 依赖路由器正确实现 UPnP IGD；部分老旧路由器仅支持永久租期（本服务端会自动降级为 `lease=0`）或重启后清空映射表（本服务端会周期检测并自动重建） |
+| **路由器手动端口映射** | 当路由器禁用 UPnP 或处于更严格安全策略时，在路由器手动转发 `TCP 48984, 48989, 49010` 与 `UDP 48998, 48999, 49000, 49010` 到 PicoKVM 固定局域网 IP，并保持 `upnp = false` | 建议为 PicoKVM 绑定 DHCP 静态 IP；禁止将 SSH (`22`)、Management API、mDNS (`5353`) 或原厂 KVM Web 端口映射到公网 |
+| **双重 NAT（光猫路由 + 副路由）** | 路由器 WAN 口拿到的仍是 RFC1918 私网 IP（如 `192.168.1.x`、`10.x.x.x`） | `streamd` 会在日志输出明确警告；即使副路由 UPnP 映射成功，外网也无法直接穿透光猫，需将光猫改桥接或在光猫侧做 DMZ/二级转发 |
+| **运营商 CGNAT（`100.64.0.0/10`）** | 路由器 WAN 口位于运营商级共享 NAT 网段 | `streamd` 会在日志输出明确警告且不会把 CGNAT IP 写入 `/serverinfo` `<ExternalIP>`；UPnP 映射成功**不代表公网可达**，此类网络需向运营商申请公网 IPv4 或改用 Tailscale / WireGuard 等组网方案 |
+
+### 5.4 公网串流加密安全提醒
+
+- GameStream 配对与 HTTPS 接口强制使用 **RSA-2048 + mTLS**，Control V2 使用 **AES-128-GCM**，Audio 使用 **AES-128-CBC**。
+- `deploy/picokvm/streamd.toml` 默认设置 `video.encrypt_video = false` 以降低单核 Cortex-A7 局域网串流的 CPU 负载；**若通过公网直接暴露端口（`upnp = true` 或手动端口转发），明文视频 RTP 包存在被链路窃听的风险**。开启 `upnp = true` 且 `encrypt_video = false` 时 `streamd` 会在启动日志输出明确警告，外网直连场景建议评估开启 `video.encrypt_video = true`（或在 WireGuard/Tailscale 隧道内串流）。

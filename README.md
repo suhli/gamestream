@@ -70,6 +70,21 @@ export KVM_HOST="192.168.1.50"
 bash scripts/e2e-board-validate.sh h264 10
 ```
 
+### 4. 多设备共存（`port_offset`）与外网 UPnP IGD 映射
+
+当家庭局域网内同时运行 Windows Sunshine（默认端口）与 PicoKVM `streamd` 时，可在 `streamd.toml` 顶层配置全局端口偏移与 UPnP 自动端口映射（默认 `port_offset = 0`、`upnp = false`）：
+
+```toml
+port_offset = 1000
+upnp = true
+```
+
+生效端口组：`HTTPS 48984/TCP`、`HTTP 48989/TCP`、`Video 48998/UDP`、`Control 48999/UDP`、`Audio 49000/UDP`、`RTSP 49010/TCP+UDP`（mDNS `5353`、本地 Management API、SSDP `1900` 不受偏移影响）。
+
+- **Moonlight 局域网连接**：自动 mDNS 发现，或手动添加 `192.168.1.100:48989`
+- **Moonlight 外网连接**：手动添加 `home.example.com:48989`（与默认端口的 Windows PC `home.example.com:47989` 互不冲突）
+- 详见 [docs/manual-testing-guide.md](docs/manual-testing-guide.md) 中的 UPnP、手动映射、双重 NAT / CGNAT 及公网视频加密安全说明。
+
 ## 文档索引
 
 - [PicoKVM 上板部署与手动测试操作手册](docs/manual-testing-guide.md)

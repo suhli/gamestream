@@ -20,6 +20,8 @@ pub struct ServerInfo {
     pub unique_id: String,
     pub mac: String,
     pub local_ip: String,
+    /// Optional publicly routable WAN IPv4 reported by UPnP IGD (omitted when unknown or non-public).
+    pub external_ip: Option<String>,
     pub http_port: u16,
     pub https_port: u16,
     pub codec_mode_support: u32,
@@ -51,6 +53,11 @@ impl ServerInfo {
             ));
         }
 
+        let external_ip_xml = match &self.external_ip {
+            Some(ip) if !ip.is_empty() => format!("<ExternalIP>{}</ExternalIP>", escape_xml(ip)),
+            _ => String::new(),
+        };
+
         format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
             <root status_code=\"200\">\
@@ -63,6 +70,7 @@ impl ServerInfo {
             <MaxLumaPixelsHEVC>{max_luma_hevc}</MaxLumaPixelsHEVC>\
             <mac>{mac}</mac>\
             <LocalIP>{local_ip}</LocalIP>\
+            {external_ip_xml}\
             <ServerCodecModeSupport>{codec_support}</ServerCodecModeSupport>\
             <SupportedDisplayMode>{modes_xml}</SupportedDisplayMode>\
             <PairStatus>{pair_status}</PairStatus>\
@@ -78,6 +86,7 @@ impl ServerInfo {
             max_luma_hevc = max_luma_hevc,
             mac = escape_xml(&self.mac),
             local_ip = escape_xml(&self.local_ip),
+            external_ip_xml = external_ip_xml,
             codec_support = self.codec_mode_support,
             modes_xml = modes_xml,
             pair_status = u8::from(self.paired),
@@ -187,6 +196,7 @@ mod tests {
             unique_id: "12345678-1234-1234-1234-1234567890AB".into(),
             mac: "AA:BB:CC:DD:EE:FF".into(),
             local_ip: "192.168.1.50".into(),
+            external_ip: None,
             http_port: 47989,
             https_port: 47984,
             codec_mode_support: codec_support::H264,

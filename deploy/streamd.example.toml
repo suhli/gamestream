@@ -11,6 +11,15 @@ rtsp_port = 48010
 video_port = 47998
 control_port = 47999
 audio_port = 48000
+# Global port offset for coexisting with another GameStream/Sunshine host behind one public IP:
+#   Default (single host): port_offset = 0, upnp = false
+#   Multi-host WAN example (Windows Sunshine on default ports + PicoKVM on +1000):
+#     port_offset = 1000
+#     upnp = true
+#   (Effective ports: HTTPS 48984, HTTP 48989, Video 48998, Control 48999, Audio 49000, RTSP 49010;
+#    mDNS 5353, Management API, and UPnP SSDP 1900 are never offset.)
+port_offset = 0
+upnp = false
 # management_port = 47991         # Optional lightweight JSON management API (disabled by default)
 
 mdns_enabled = true

@@ -25,14 +25,20 @@ pub struct ServerConfig {
     /// MAC address reported in `/serverinfo`.
     pub mac_address: String,
 
-    /// Port assignments.
+    /// Port assignments (base GameStream ports before applying `port_offset`).
     pub http_port: u16,
     pub https_port: u16,
     pub rtsp_port: u16,
     pub video_port: u16,
     pub control_port: u16,
     pub audio_port: u16,
-    /// Optional management HTTP API port (disabled when `None`).
+    /// Global non-negative port offset applied once to all GameStream ports
+    /// (`http_port`, `https_port`, `rtsp_port`, `video_port`, `control_port`, `audio_port`).
+    /// Does NOT affect mDNS (`5353`), local Management API, or UPnP SSDP (`1900`).
+    pub port_offset: u16,
+    /// Enable automatic UPnP IGD WAN port mapping for the effective GameStream ports.
+    pub upnp: bool,
+    /// Optional management HTTP API port (disabled when `None`; not affected by `port_offset`).
     pub management_port: Option<u16>,
     /// Bind address for the optional management HTTP API (defaults to loopback `127.0.0.1`).
     pub management_bind_addr: IpAddr,
@@ -127,6 +133,8 @@ impl Default for ServerConfig {
             video_port: DEFAULT_VIDEO_PORT,
             control_port: DEFAULT_CONTROL_PORT,
             audio_port: DEFAULT_AUDIO_PORT,
+            port_offset: 0,
+            upnp: false,
             management_port: None,
             management_bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             mdns_enabled: true,
@@ -194,7 +202,77 @@ impl Default for ObservabilitySettings {
     }
 }
 
+/// Final effective GameStream listening ports computed once from raw config ports + `port_offset`.
+///
+/// Port `0` retains OS ephemeral allocation semantics (used by automated tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectivePorts {
+    pub http: u16,
+    pub https: u16,
+    pub rtsp: u16,
+    pub video: u16,
+    pub control: u16,
+    pub audio: u16,
+}
+
 impl ServerConfig {
+    /// Compute and validate the final effective GameStream ports from base ports + `port_offset`.
+    ///
+    /// - Preserves ephemeral port `0` when the base port is `0`.
+    /// - Uses `checked_add` to reject any `u16` overflow (`> 65535`).
+    /// - Rejects same-protocol port collisions across TCP (`http`, `https`, `rtsp`, and overlapping
+    ///   `management_port`) and UDP (`video`, `control`, `audio`, `rtsp`).
+    /// - Does NOT mutate `self`, ensuring `port_offset` can never be accidentally double-applied.
+    pub fn resolve_effective_ports(&self) -> Result<EffectivePorts, String> {
+        let apply = |name: &str, base: u16| -> Result<u16, String> {
+            if base == 0 {
+                return Ok(0);
+            }
+            base.checked_add(self.port_offset).ok_or_else(|| {
+                format!(
+                    "port overflow for {name}: base port {base} + port_offset {} exceeds 65535",
+                    self.port_offset
+                )
+            })
+        };
+
+        let ports = EffectivePorts {
+            http: apply("http_port", self.http_port)?,
+            https: apply("https_port", self.https_port)?,
+            rtsp: apply("rtsp_port", self.rtsp_port)?,
+            video: apply("video_port", self.video_port)?,
+            control: apply("control_port", self.control_port)?,
+            audio: apply("audio_port", self.audio_port)?,
+        };
+
+        // Check same-protocol TCP port conflicts (non-ephemeral ports only)
+        let mut tcp_ports: Vec<(&str, u16)> = vec![
+            ("http", ports.http),
+            ("https", ports.https),
+            ("rtsp", ports.rtsp),
+        ];
+        if let Some(mgmt) = self.management_port {
+            let addrs_overlap = self.bind_addr.is_unspecified()
+                || self.management_bind_addr.is_unspecified()
+                || self.bind_addr == self.management_bind_addr;
+            if addrs_overlap {
+                tcp_ports.push(("management", mgmt));
+            }
+        }
+        check_protocol_conflicts("TCP", &tcp_ports)?;
+
+        // Check same-protocol UDP port conflicts (RTSP listens on UDP too)
+        let udp_ports = [
+            ("video", ports.video),
+            ("control", ports.control),
+            ("audio", ports.audio),
+            ("rtsp", ports.rtsp),
+        ];
+        check_protocol_conflicts("UDP", &udp_ports)?;
+
+        Ok(ports)
+    }
+
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
@@ -230,6 +308,26 @@ pub fn detect_primary_ipv4() -> Option<Ipv4Addr> {
     }
 }
 
+fn check_protocol_conflicts(proto: &str, entries: &[(&str, u16)]) -> Result<(), String> {
+    for i in 0..entries.len() {
+        let (name_a, port_a) = entries[i];
+        if port_a == 0 {
+            continue;
+        }
+        for &(name_b, port_b) in &entries[i + 1..] {
+            if port_b == 0 {
+                continue;
+            }
+            if port_a == port_b {
+                return Err(format!(
+                    "{proto} port conflict: `{name_a}` and `{name_b}` both resolve to port {port_a}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,7 +339,129 @@ mod tests {
         let parsed: ServerConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.hostname, cfg.hostname);
         assert_eq!(parsed.http_port, 47989);
+        assert_eq!(parsed.port_offset, 0);
+        assert!(!parsed.upnp);
         assert_eq!(parsed.video.fec_percentage, 20);
         assert_eq!(parsed.observability.stats_log_interval_secs, 0);
+    }
+
+    #[test]
+    fn port_offset_zero_keeps_defaults() {
+        let cfg = ServerConfig::default();
+        let eff = cfg.resolve_effective_ports().unwrap();
+        assert_eq!(eff.https, 47984);
+        assert_eq!(eff.http, 47989);
+        assert_eq!(eff.video, 47998);
+        assert_eq!(eff.control, 47999);
+        assert_eq!(eff.audio, 48000);
+        assert_eq!(eff.rtsp, 48010);
+    }
+
+    #[test]
+    fn port_offset_1000_shifts_all_gamestream_ports_only() {
+        let cfg = ServerConfig {
+            port_offset: 1000,
+            management_port: Some(47991),
+            ..Default::default()
+        };
+        let eff = cfg.resolve_effective_ports().unwrap();
+        assert_eq!(eff.https, 48984);
+        assert_eq!(eff.http, 48989);
+        assert_eq!(eff.video, 48998);
+        assert_eq!(eff.control, 48999);
+        assert_eq!(eff.audio, 49000);
+        assert_eq!(eff.rtsp, 49010);
+        // Calling resolve_effective_ports multiple times never double-applies offset
+        assert_eq!(cfg.resolve_effective_ports().unwrap(), eff);
+        // Management port is untouched by port_offset
+        assert_eq!(cfg.management_port, Some(47991));
+    }
+
+    #[test]
+    fn custom_base_ports_combine_with_offset() {
+        let cfg = ServerConfig {
+            https_port: 50000,
+            http_port: 50005,
+            video_port: 50010,
+            control_port: 50011,
+            audio_port: 50012,
+            rtsp_port: 50020,
+            port_offset: 200,
+            ..Default::default()
+        };
+        let eff = cfg.resolve_effective_ports().unwrap();
+        assert_eq!(eff.https, 50200);
+        assert_eq!(eff.http, 50205);
+        assert_eq!(eff.video, 50210);
+        assert_eq!(eff.control, 50211);
+        assert_eq!(eff.audio, 50212);
+        assert_eq!(eff.rtsp, 50220);
+    }
+
+    #[test]
+    fn port_offset_rejects_overflow_negative_toml_and_conflicts() {
+        // Overflow: 48010 + 18000 > 65535
+        let overflow = ServerConfig {
+            port_offset: 18000,
+            ..Default::default()
+        };
+        let err = overflow.resolve_effective_ports().unwrap_err();
+        assert!(err.contains("overflow"), "unexpected err: {err}");
+
+        // Negative port_offset rejected by TOML parser (u16)
+        assert!(toml::from_str::<ServerConfig>("port_offset = -100\n").is_err());
+
+        // TCP conflict: http == https
+        let tcp_conflict = ServerConfig {
+            http_port: 47984,
+            https_port: 47984,
+            ..Default::default()
+        };
+        let err = tcp_conflict.resolve_effective_ports().unwrap_err();
+        assert!(err.contains("TCP port conflict"), "unexpected err: {err}");
+
+        // UDP conflict: video == control
+        let udp_conflict = ServerConfig {
+            video_port: 48000,
+            audio_port: 48000,
+            ..Default::default()
+        };
+        let err = udp_conflict.resolve_effective_ports().unwrap_err();
+        assert!(err.contains("UDP port conflict"), "unexpected err: {err}");
+
+        // Management port colliding with offset HTTP port on overlapping bind address
+        let mgmt_conflict = ServerConfig {
+            port_offset: 1000,
+            management_port: Some(48989),
+            ..Default::default()
+        };
+        let err = mgmt_conflict.resolve_effective_ports().unwrap_err();
+        assert!(err.contains("TCP port conflict"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn ephemeral_zero_ports_are_preserved() {
+        let cfg = ServerConfig {
+            http_port: 0,
+            https_port: 0,
+            rtsp_port: 0,
+            video_port: 0,
+            control_port: 0,
+            audio_port: 0,
+            port_offset: 1000,
+            ..Default::default()
+        };
+        let eff = cfg.resolve_effective_ports().unwrap();
+        assert_eq!(
+            eff,
+            EffectivePorts {
+                http: 0,
+                https: 0,
+                rtsp: 0,
+                video: 0,
+                control: 0,
+                audio: 0,
+            }
+        );
     }
 }

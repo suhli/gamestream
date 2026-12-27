@@ -65,6 +65,7 @@ struct HttpRequest {
     method: String,
     path: String,
     query: HashMap<String, String>,
+    host: Option<String>,
     body: Vec<u8>,
 }
 
@@ -303,6 +304,14 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HttpR
         None => (raw_path.to_string(), HashMap::new()),
     };
 
+    let host = req
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .and_then(|h| std::str::from_utf8(h.value).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let content_len = req
         .headers
         .iter()
@@ -329,6 +338,7 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HttpR
         method,
         path,
         query,
+        host,
         body,
     })
 }
@@ -396,6 +406,7 @@ async fn dispatch_nvhttp(
                 unique_id: state.server_uuid.clone(),
                 mac: state.config.mac_address.clone(),
                 local_ip: state.advertise_ip.to_string(),
+                external_ip: state.upnp_status.public_wan_ipv4().map(|ip| ip.to_string()),
                 http_port: state.actual_ports.http,
                 https_port: state.actual_ports.https,
                 codec_mode_support: codec_mask,
@@ -471,7 +482,9 @@ async fn dispatch_nvhttp(
                         state.metrics.record_session_reconnect();
                         state.stop_active_pipeline().await;
                     }
-                    let url = format!("rtsp://{}:{}", state.advertise_ip, state.actual_ports.rtsp);
+                    let rtsp_host =
+                        resolve_rtsp_session_host(req.host.as_deref(), state.advertise_ip);
+                    let url = format!("rtsp://{rtsp_host}:{}", state.actual_ports.rtsp);
                     info!(client = %client.unique_id, is_resume, %url, "session launched");
                     if is_resume {
                         HttpResponse::xml(resume_xml(&url))
@@ -656,15 +669,18 @@ async fn dispatch_management(req: HttpRequest, state: &Arc<ServerState>) -> Http
                 "hostname": state.config.hostname,
                 "server_uuid": state.server_uuid,
                 "paired_clients": clients,
+                "port_offset": state.config.port_offset,
                 "session": status,
                 "ports": {
                     "http": state.actual_ports.http,
                     "https": state.actual_ports.https,
                     "rtsp": state.actual_ports.rtsp,
+                    "rtsp_udp": state.actual_ports.rtsp_udp,
                     "video": state.actual_ports.video,
                     "control": state.actual_ports.control,
                     "audio": state.actual_ports.audio,
-                }
+                },
+                "upnp": state.upnp_status.snapshot(),
             });
             HttpResponse::json(200, "OK", body.to_string())
         }
@@ -738,6 +754,42 @@ async fn dispatch_management(req: HttpRequest, state: &Arc<ServerState>) -> Http
             )
         }
         _ => HttpResponse::json(404, "Not Found", r#"{"error":"not found"}"#.into()),
+    }
+}
+
+/// Resolve the hostname/IP embedded in `<sessionUrl0>rtsp://<host>:<rtsp_port></sessionUrl0>`.
+///
+/// Uses the incoming HTTP `Host` header (stripping `:port`) when it is a valid IPv4 or domain name,
+/// so LAN clients (`192.168.1.23:48984`) receive `rtsp://192.168.1.23:49010` while WAN clients
+/// (`home.example.com:48984`) receive `rtsp://home.example.com:49010` — without overwriting `LocalIP`.
+/// Falls back to `advertise_ip` when `Host` is absent, invalid, or `"localhost"`.
+fn resolve_rtsp_session_host(
+    host_header: Option<&str>,
+    advertise_ip: std::net::Ipv4Addr,
+) -> String {
+    let Some(raw) = host_header else {
+        return advertise_ip.to_string();
+    };
+    let trimmed = raw.trim();
+    // Strip optional :port (ignore bracketed IPv6 for IPv4-only RTSP URLs)
+    if trimmed.starts_with('[') {
+        return advertise_ip.to_string();
+    }
+    let host_only = match trimmed.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => h,
+        _ => trimmed,
+    };
+    if host_only.is_empty() || host_only.len() > 253 || host_only.eq_ignore_ascii_case("localhost")
+    {
+        return advertise_ip.to_string();
+    }
+    let valid_host = host_only
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    if valid_host && !host_only.starts_with('.') && !host_only.ends_with('.') {
+        host_only.to_string()
+    } else {
+        advertise_ip.to_string()
     }
 }
 
