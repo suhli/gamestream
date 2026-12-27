@@ -1,5 +1,5 @@
 //! GameStream Audio RTP (`pt=97`), AES-128-CBC encryption (`SS_ENC_AUDIO`), and
-//! RS(4, 2) Audio Forward Error Correction (`pt=0xC7`, `AUDIO_FEC_HEADER`).
+//! RS(4, 2) Audio Forward Error Correction (`pt=127`, `AUDIO_FEC_HEADER`).
 
 use bytes::{BufMut, BytesMut};
 
@@ -9,7 +9,7 @@ use crate::video_rtp::{RtpHeader, RTP_HEADER_LEN};
 use crate::ProtocolError;
 
 pub const AUDIO_RTP_PAYLOAD_TYPE: u8 = 97; // 0x61
-pub const AUDIO_FEC_PAYLOAD_TYPE: u8 = 0xC7; // 199
+pub const AUDIO_FEC_PAYLOAD_TYPE: u8 = 127; // 0x7F (Moonlight RTP_PAYLOAD_TYPE_AUDIO_FEC)
 pub const AUDIO_FEC_DATA_SHARDS: usize = 4;
 pub const AUDIO_FEC_PARITY_SHARDS: usize = 2;
 pub const AUDIO_FEC_HEADER_LEN: usize = 12;

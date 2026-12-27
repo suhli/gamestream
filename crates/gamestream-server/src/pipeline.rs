@@ -1,12 +1,14 @@
 //! Real-time streaming pipelines: Video UDP (RTP/FEC/GCM), Audio UDP (RTP/FEC/CBC),
 //! and Control UDP (ENet + Control V2 + InputSink with guaranteed disconnect reset).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use backend_test::NetworkFaultProfile;
+use bytes::Bytes;
 use gamestream_protocol::audio_rtp::AudioPacketizer;
 use gamestream_protocol::control::{ControlCodec, ControlMessage};
 use gamestream_protocol::encryption_flags;
@@ -34,6 +36,7 @@ pub struct RunningPipeline {
     stop_tx: watch::Sender<bool>,
     cancel_flag: Arc<AtomicBool>,
     video_thread: Option<std::thread::JoinHandle<()>>,
+    audio_thread: Option<std::thread::JoinHandle<()>>,
     handles: Vec<JoinHandle<()>>,
     input_sink: Arc<dyn InputSink>,
     idr_requested: Arc<AtomicBool>,
@@ -76,6 +79,12 @@ impl RunningPipeline {
         if let Some(vt) = self.video_thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = vt.join();
+            })
+            .await;
+        }
+        if let Some(at) = self.audio_thread.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = at.join();
             })
             .await;
         }
@@ -407,6 +416,9 @@ pub fn activate_streaming_pipeline(
             };
             let mut client_addr: Option<SocketAddr> = None;
             let mut ping_buf = [0u8; 64];
+            let mut pts_anchor: Option<(u64, u64)> = None;
+            let mut last_capture_pts_us: u64 = 0;
+            let mut last_emitted_ts_us: u64 = 0;
 
             loop {
                 tokio::select! {
@@ -439,8 +451,23 @@ pub fn activate_streaming_pipeline(
                                 None => continue,
                             };
 
-                            // 90kHz RTP timestamp derived from shared monotonic session clock
-                            let rtp_ts = ((session_clock.elapsed().as_micros() as u64 * 90) / 1000) as u32;
+                            // 90kHz RTP timestamp anchored to hardware capture PTS when available
+                            // (eliminates encode/queue jitter from client Host Frametime), synced
+                            // to the shared monotonic session clock at the first frame.
+                            let now_session_us = session_clock.elapsed().as_micros() as u64;
+                            let ts_us = if frame.capture_pts_us > 0
+                                && frame.capture_pts_us >= last_capture_pts_us
+                            {
+                                last_capture_pts_us = frame.capture_pts_us;
+                                let (base_pts, base_session) =
+                                    *pts_anchor.get_or_insert((frame.capture_pts_us, now_session_us));
+                                base_session.saturating_add(frame.capture_pts_us - base_pts)
+                            } else {
+                                now_session_us
+                            }
+                            .max(last_emitted_ts_us);
+                            last_emitted_ts_us = ts_us;
+                            let rtp_ts = ((ts_us * 90) / 1000) as u32;
                             let host_latency_us = frame.capture_duration_us + frame.encode_duration_us;
 
                             let packets = match packetizer.packetize_frame(
@@ -458,21 +485,18 @@ pub fn activate_streaming_pipeline(
                             };
                             let pkt_fec_us = t_pkt.elapsed().as_micros() as u32;
 
-                            // Burst pacing: avoid sub-millisecond OS sleeps (coarse timer ticks on
-                            // embedded Linux CONFIG_HZ=100/250 or Windows 15.6ms would stall frames).
+                            // Burst pacing for large frames (especially IDRs >32 packets / ~45 KB):
+                            // spread into 2..=4 bursts spaced by ~2ms so Wi-Fi AP TX queues don't
+                            // overflow while keeping small P-frames at zero pacing latency.
                             let t_send = Instant::now();
                             let frame_budget_us = 1_000_000u64 / fps as u64;
-                            let burst_size = 8usize;
-                            let num_bursts = packets.len().div_ceil(burst_size);
-                            let burst_step = if num_bursts > 1 {
-                                let us = frame_budget_us / 2 / num_bursts as u64;
-                                if us >= 2_000 {
-                                    Duration::from_micros(us)
-                                } else {
-                                    Duration::ZERO
-                                }
+                            let (burst_size, burst_step) = if packets.len() > 32 {
+                                let num_bursts = (packets.len() / 32).clamp(2, 4);
+                                let step_us = (frame_budget_us / 2 / num_bursts as u64)
+                                    .clamp(2_000, 3_000);
+                                (packets.len().div_ceil(num_bursts), Duration::from_micros(step_us))
                             } else {
-                                Duration::ZERO
+                                (packets.len().max(1), Duration::ZERO)
                             };
 
                             let mut total_bytes = 0u64;
@@ -491,7 +515,10 @@ pub fn activate_streaming_pipeline(
                                     total_bytes += pkt.len() as u64;
                                     sent_pkts += 1;
                                 }
-                                if !burst_step.is_zero() && (pkt_i + 1) % burst_size == 0 {
+                                if !burst_step.is_zero()
+                                    && (pkt_i + 1) % burst_size == 0
+                                    && pkt_i + 1 < packets.len()
+                                {
                                     tokio::time::sleep(burst_step).await;
                                 }
                             }
@@ -504,8 +531,166 @@ pub fn activate_streaming_pipeline(
         })
     };
 
-    // 3. Audio UDP sender + ping listener task
-    let audio_task = {
+    // 3. Audio UDP sender + ping listener task.
+    // For live blocking hardware audio sources (e.g. `rv1106-hdmi-audio`), capture runs on a
+    // dedicated OS thread synchronized to the 48kHz hardware clock so it never blocks Tokio
+    // and avoids 5ms timer drift clicks.
+    let use_live_audio_thread = audio_source
+        .as_ref()
+        .is_some_and(|s| s.name() == "rv1106-hdmi-audio");
+
+    let mut audio_thread: Option<std::thread::JoinHandle<()>> = None;
+    let audio_task = if use_live_audio_thread {
+        let mut hw_audio = audio_source.take().unwrap();
+        let audio_queue: Arc<StdMutex<VecDeque<Bytes>>> =
+            Arc::new(StdMutex::new(VecDeque::with_capacity(4)));
+        let audio_notify = Arc::new(Notify::new());
+        let aud_stop = stop_rx.clone();
+        let aud_cancel = cancel_flag.clone();
+        let aud_queue_prod = audio_queue.clone();
+        let aud_notify_prod = audio_notify.clone();
+        let aud_metrics = metrics.clone();
+
+        let thread_res = std::thread::Builder::new()
+            .name(format!("gs-aud-{generation}"))
+            .spawn(move || {
+                if let Err(e) = hw_audio.configure(&acfg) {
+                    warn!(error = %e, "RV1106 HDMI audio configure failed; audio task will emit silence");
+                    return;
+                }
+                while !*aud_stop.borrow() && !aud_cancel.load(Ordering::Acquire) {
+                    match hw_audio.next_frame() {
+                        Ok(frame) => {
+                            let opus = match frame.payload {
+                                AudioPayload::Opus(b) => b,
+                                AudioPayload::PcmI16(_) => {
+                                    Bytes::from_static(&OPUS_SILENCE_FRAME_5MS_STEREO)
+                                }
+                            };
+                            let mut q = aud_queue_prod.lock().unwrap();
+                            // Cap queue depth to 4 frames (20ms) so audio never lags behind video
+                            while q.len() >= 4 {
+                                q.pop_front();
+                                aud_metrics.record_audio_drop(1);
+                            }
+                            q.push_back(opus);
+                            drop(q);
+                            aud_notify_prod.notify_one();
+                        }
+                        Err(AudioError::Io(_)) => continue,
+                        Err(AudioError::Unavailable) => {
+                            if *aud_stop.borrow() || aud_cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            warn!("RV1106 HDMI audio unavailable; retrying configure in 500ms");
+                            std::thread::sleep(Duration::from_millis(500));
+                            if *aud_stop.borrow() || aud_cancel.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = hw_audio.configure(&acfg);
+                        }
+                        Err(e) => {
+                            debug!(error = %e, "RV1106 HDMI audio error");
+                            aud_metrics.record_audio_drop(1);
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+                drop(hw_audio);
+            });
+        match thread_res {
+            Ok(t) => audio_thread = Some(t),
+            Err(e) => {
+                warn!(error = %e, "failed to spawn audio capture thread; falling back to silence")
+            }
+        }
+
+        let mut stop = stop_rx.clone();
+        let metrics = metrics.clone();
+        let ping_payload = session.audio_ping_payload;
+        let audio_enc = if (negotiated.encryption_flags & encryption_flags::AUDIO) != 0 {
+            Some((session.rikey, session.rikeyid))
+        } else {
+            None
+        };
+        let frame_ms = negotiated.audio_packet_duration_ms.max(5);
+
+        tokio::spawn(async move {
+            let mut packetizer = AudioPacketizer::new(audio_enc, audio_fec_enabled);
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut ping_buf = [0u8; 64];
+            let mut last_sent = Instant::now();
+            let samples_per_pkt = frame_ms * 48;
+            let mut rtp_ts_48k: Option<u32> = None;
+            let mut fallback = tokio::time::interval(Duration::from_millis(frame_ms as u64 * 4));
+            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    recv = audio_sock.recv_from(&mut ping_buf) => {
+                        if let Ok((n, peer)) = recv {
+                            let is_ping = (n >= 4 && &ping_buf[..4] == b"PING")
+                                || (n >= 16 && ping_buf[..16] == ping_payload);
+                            if is_ping && client_addr != Some(peer) {
+                                info!(%peer, "audio UDP peer registered");
+                                client_addr = Some(peer);
+                            }
+                        }
+                    }
+                    _ = audio_notify.notified() => {
+                        loop {
+                            let (pkt_opt, qdepth) = {
+                                let mut q = audio_queue.lock().unwrap();
+                                (q.pop_front(), q.len() as u32)
+                            };
+                            let Some(opus) = pkt_opt else { break; };
+                            let Some(peer) = client_addr else { continue; };
+                            let ts = match rtp_ts_48k {
+                                Some(prev) => prev.wrapping_add(samples_per_pkt),
+                                None => ((session_clock.elapsed().as_micros() as u64 * 48) / 1000) as u32,
+                            };
+                            rtp_ts_48k = Some(ts);
+                            match packetizer.packetize_opus(&opus, ts) {
+                                Ok(pkts) => {
+                                    let mut sent = 0u64;
+                                    for pkt in pkts {
+                                        if audio_sock.send_to(&pkt, peer).await.is_ok() {
+                                            sent += 1;
+                                        }
+                                    }
+                                    last_sent = Instant::now();
+                                    metrics.record_audio_out(sent, qdepth);
+                                }
+                                Err(e) => warn!(error = %e, "audio packetization error"),
+                            }
+                        }
+                    }
+                    _ = fallback.tick() => {
+                        // Keep audio stream alive with silence if HDMI audio is temporarily absent
+                        let Some(peer) = client_addr else { continue; };
+                        if last_sent.elapsed() >= Duration::from_millis(25) {
+                            let ts = match rtp_ts_48k {
+                                Some(prev) => prev.wrapping_add(samples_per_pkt),
+                                None => ((session_clock.elapsed().as_micros() as u64 * 48) / 1000) as u32,
+                            };
+                            rtp_ts_48k = Some(ts);
+                            if let Ok(pkts) = packetizer.packetize_opus(&OPUS_SILENCE_FRAME_5MS_STEREO, ts) {
+                                let mut sent = 0u64;
+                                for pkt in pkts {
+                                    if audio_sock.send_to(&pkt, peer).await.is_ok() {
+                                        sent += 1;
+                                    }
+                                }
+                                last_sent = Instant::now();
+                                metrics.record_audio_out(sent, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    } else {
         let mut stop = stop_rx.clone();
         let metrics = metrics.clone();
         let ping_payload = session.audio_ping_payload;
@@ -708,10 +893,11 @@ pub fn activate_streaming_pipeline(
                                                 idr.store(true, Ordering::Release);
                                             }
                                             ControlMessage::LossStats { packets_lost, .. } => {
+                                                // LossStats is periodic telemetry (includes FEC-recovered
+                                                // packets); do NOT force an IDR here — Moonlight sends
+                                                // explicit IdrFrameRequest / InvalidateRefFrames on
+                                                // unrecoverable frame loss.
                                                 metrics.record_client_loss(packets_lost as u64);
-                                                if packets_lost > 0 {
-                                                    idr.store(true, Ordering::Release);
-                                                }
                                             }
                                             ControlMessage::Input(input_ev) => {
                                                 match input_ev {
@@ -755,6 +941,7 @@ pub fn activate_streaming_pipeline(
         stop_tx,
         cancel_flag,
         video_thread,
+        audio_thread,
         handles: vec![video_sender, audio_task, control_task],
         input_sink,
         idr_requested,

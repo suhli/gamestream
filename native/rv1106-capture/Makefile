@@ -24,11 +24,12 @@ SRCS := \
 	src/metrics.c \
 	src/v4l2_hdmi.c \
 	src/rkmpi_venc.c \
+	src/alsa_opus.c \
 	src/main.c
 
 CFLAGS_COMMON := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -fno-strict-aliasing
 CFLAGS_RV1106 := $(CFLAGS_COMMON) -DRV1106_1103 -Iinclude -I$(SDK_INC) -I$(SDK_INC)/libdrm -I$(SDK_INC)/rga -I$(SDK_INC)/rockchip
-LDFLAGS_RV1106 := -L$(SDK_LIB) -Wl,-rpath-link,$(SDK_LIB)
+LDFLAGS_RV1106 := -L$(SDK_LIB) -Wl,-rpath-link,$(SDK_LIB) -Wl,-rpath,/oem/usr/lib:/oem/lib
 LDLIBS_RV1106  := -lrockit -lrockchip_mpp -lrga -lpthread -ldl -lm
 
 .PHONY: all check-sdk host-test clean

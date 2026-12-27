@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT OR Apache-2.0 */
 #define _POSIX_C_SOURCE 200809L
 
+#include "alsa_opus.h"
 #include "capture_config.h"
 #include "ipc_client.h"
 #include "ipc_proto.h"
@@ -38,6 +39,9 @@ void gs_capture_config_defaults(gs_capture_config_t *cfg) {
     snprintf(cfg->video_device, sizeof(cfg->video_device), "%s", GS_DEFAULT_VIDEO_DEV);
     snprintf(cfg->subdev_device, sizeof(cfg->subdev_device), "%s", GS_DEFAULT_SUBDEV_DEV);
     snprintf(cfg->hdmi_status_file, sizeof(cfg->hdmi_status_file), "%s", GS_DEFAULT_HDMI_STATUS_FILE);
+    snprintf(cfg->audio_device, sizeof(cfg->audio_device), "%s", GS_DEFAULT_AUDIO_DEV);
+    cfg->audio_bitrate_bps = 96000u;
+    cfg->audio_frame_ms    = 5u;
     cfg->duration_secs    = 10u;
     cfg->codec            = GS_CODEC_H264;
     cfg->rc_mode          = GS_RC_CBR;
@@ -699,32 +703,12 @@ static int run_pipeline_loop(gs_pipeline_runtime_t *rt) {
         }
         dmabuf_ok = true;
 
-        bool q_ok = true;
-        for (uint32_t i = 0; i < rt->v4l2.fmt.actual_buf_count; i++) {
-            int fd = -1;
-            uint32_t sz = 0;
-            if (gs_rkmpi_acquire_for_v4l2(rt->rkmpi, i, &fd, &sz) < 0 ||
-                gs_v4l2_qbuf_dmabuf(&rt->v4l2, i, fd, sz) != 0) {
-                q_ok = false;
-                break;
-            }
-        }
-        if (!q_ok || gs_v4l2_streamon(&rt->v4l2) != 0) {
-            int err = errno ? errno : EIO;
-            fprintf(stderr, "stream-capture: V4L2 QBUF/STREAMON failed: %s\n", strerror(err));
-            gs_v4l2_close_video(&rt->v4l2);
-            gs_rkmpi_pool_destroy(rt->rkmpi);
-            if (record_setup_failure(rt, &setup_fail_streak, err, "V4L2 QBUF/STREAMON failed")) {
-                break;
-            }
-            (void)gs_hdmi_wait_source_change(&rt->v4l2, g_wakeup_pipe[0], 300);
-            continue;
-        }
-
         uint32_t src_fps = (tim.fps_milli >= 1000u) ? ((tim.fps_milli + 500u) / 1000u) : 60u;
         uint32_t dst_fps = (cfg_snap.target_fps > 0u && cfg_snap.target_fps < src_fps)
             ? cfg_snap.target_fps : src_fps;
 
+        /* Start RKMPI VENC BEFORE V4L2 STREAMON so VENC's ~50-60ms channel init does NOT let
+         * V4L2 pre-fill 2-3 stale capture frames into the FIFO queue (eliminates 33-50ms startup lag). */
         if (gs_rkmpi_venc_start(rt->rkmpi,
                                 rt->v4l2.fmt.width, rt->v4l2.fmt.height,
                                 rt->v4l2.fmt.bytesperline[0],
@@ -745,6 +729,29 @@ static int run_pipeline_loop(gs_pipeline_runtime_t *rt) {
             continue;
         }
         venc_ok = true;
+
+        bool q_ok = true;
+        for (uint32_t i = 0; i < rt->v4l2.fmt.actual_buf_count; i++) {
+            int fd = -1;
+            uint32_t sz = 0;
+            if (gs_rkmpi_acquire_for_v4l2(rt->rkmpi, i, &fd, &sz) < 0 ||
+                gs_v4l2_qbuf_dmabuf(&rt->v4l2, i, fd, sz) != 0) {
+                q_ok = false;
+                break;
+            }
+        }
+        if (!q_ok || gs_v4l2_streamon(&rt->v4l2) != 0) {
+            int err = errno ? errno : EIO;
+            fprintf(stderr, "stream-capture: V4L2 QBUF/STREAMON failed: %s\n", strerror(err));
+            gs_rkmpi_venc_stop(rt->rkmpi);
+            gs_v4l2_close_video(&rt->v4l2);
+            gs_rkmpi_pool_destroy(rt->rkmpi);
+            if (record_setup_failure(rt, &setup_fail_streak, err, "V4L2 QBUF/STREAMON failed")) {
+                break;
+            }
+            (void)gs_hdmi_wait_source_change(&rt->v4l2, g_wakeup_pipe[0], 300);
+            continue;
+        }
         setup_fail_streak = 0;
 
         /* M5: Replay any bitrate update that arrived between config snapshot and VENC activation */
@@ -864,6 +871,59 @@ static int run_pipeline_loop(gs_pipeline_runtime_t *rt) {
             }
             timeout_streak = 0;
 
+            /* Low-latency drain-to-newest: if V4L2 already completed newer frame(s) in its done-queue
+             * (e.g. after a momentary scheduling hiccup), immediately requeue the older frame(s)
+             * without wasting VENC time on stale pixels so capture FIFO lag stays strictly 0 frames. */
+            bool drain_fatal = false;
+            if (cfg_snap.low_latency) {
+                for (;;) {
+                    uint32_t next_idx = 0, next_bytes = 0;
+                    int next_fd = -1;
+                    uint64_t next_ts = 0;
+                    int nr = gs_v4l2_dqbuf_nonblock(&rt->v4l2, &next_idx, &next_fd, &next_bytes, &next_ts);
+                    if (nr == 0) {
+                        break;
+                    }
+                    if (nr < 0) {
+                        fprintf(stderr, "stream-capture: nonblock VIDIOC_DQBUF error: %s -> rebuilding\n",
+                                strerror(errno));
+                        drain_fatal = true;
+                        break;
+                    }
+                    if (nr == 2) {
+                        /* Requeue the invalid newer buffer and keep our valid `idx` */
+                        int bad_fd = -1;
+                        uint32_t bad_sz = 0;
+                        if (gs_rkmpi_get_v4l2_slot(rt->rkmpi, next_idx, &bad_fd, &bad_sz) != 0 ||
+                            gs_v4l2_qbuf_dmabuf(&rt->v4l2, next_idx, bad_fd, bad_sz) != 0) {
+                            drain_fatal = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    /* Newer valid frame available: requeue the stale `idx` and promote `next_idx`. */
+                    int stale_fd = -1;
+                    uint32_t stale_sz = 0;
+                    if (gs_rkmpi_get_v4l2_slot(rt->rkmpi, idx, &stale_fd, &stale_sz) != 0 ||
+                        gs_v4l2_qbuf_dmabuf(&rt->v4l2, idx, stale_fd, stale_sz) != 0) {
+                        fprintf(stderr, "stream-capture: failed to requeue stale capture buffer idx=%u -> rebuilding\n", idx);
+                        drain_fatal = true;
+                        break;
+                    }
+                    pthread_mutex_lock(&rt->status_lock);
+                    gs_metrics_record_drop(&rt->metrics);
+                    rt->status.frames_dropped = rt->metrics.frames_dropped;
+                    pthread_mutex_unlock(&rt->status_lock);
+                    idx = next_idx;
+                    dq_fd = next_fd;
+                    bytesused = next_bytes;
+                    dq_ts = next_ts;
+                }
+            }
+            if (drain_fatal) {
+                break;
+            }
+
             uint64_t t_dq = gs_monotonic_us();
             int requeue_fd = -1;
             uint32_t requeue_sz = 0;
@@ -949,6 +1009,7 @@ static void print_usage(const char *prog) {
            "  --capture-test            Capture real hardware encoded Annex-B bitstream to file\n"
            "  --benchmark               Run capture+encode benchmark without disk writes\n"
            "  --daemon                  Run as IPC child daemon controlled by streamd\n"
+           "  --audio-daemon            Run as ALSA->Opus audio capture daemon controlled by streamd\n"
            "\nOptions:\n"
            "  --video-dev <path>        V4L2 video node (default: %s)\n"
            "  --subdev <path>           V4L2 HDMI subdev node (default: %s)\n"
@@ -984,6 +1045,7 @@ int main(int argc, char **argv) {
         {"capture-test",     no_argument,       NULL, 1001},
         {"benchmark",        no_argument,       NULL, 1002},
         {"daemon",           no_argument,       NULL, 1003},
+        {"audio-daemon",     no_argument,       NULL, 1004},
         {"video-dev",        required_argument, NULL, 1010},
         {"subdev",           required_argument, NULL, 1011},
         {"hdmi-status-file", required_argument, NULL, 1012},
@@ -1004,6 +1066,10 @@ int main(int argc, char **argv) {
         {"output",           required_argument, NULL, 1027},
         {"json",             no_argument,       NULL, 1028},
         {"verbose",          no_argument,       NULL, 1029},
+        {"audio-dev",        required_argument, NULL, 1030},
+        {"audio-sock",       required_argument, NULL, 1031},
+        {"audio-bitrate",    required_argument, NULL, 1032},
+        {"audio-frame-ms",   required_argument, NULL, 1033},
         {"help",             no_argument,       NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
@@ -1015,6 +1081,7 @@ int main(int argc, char **argv) {
             case 1001: cfg.mode = GS_MODE_CAPTURE_TEST; break;
             case 1002: cfg.mode = GS_MODE_BENCHMARK; break;
             case 1003: cfg.mode = GS_MODE_DAEMON; break;
+            case 1004: cfg.mode = GS_MODE_AUDIO_DAEMON; break;
             case 1010: snprintf(cfg.video_device, sizeof(cfg.video_device), "%s", optarg); break;
             case 1011: snprintf(cfg.subdev_device, sizeof(cfg.subdev_device), "%s", optarg); break;
             case 1012: snprintf(cfg.hdmi_status_file, sizeof(cfg.hdmi_status_file), "%s", optarg); break;
@@ -1098,6 +1165,20 @@ int main(int argc, char **argv) {
             case 1027: snprintf(cfg.output_path, sizeof(cfg.output_path), "%s", optarg); break;
             case 1028: cfg.json_output = true; break;
             case 1029: cfg.verbose = true; break;
+            case 1030: snprintf(cfg.audio_device, sizeof(cfg.audio_device), "%s", optarg); break;
+            case 1031: snprintf(cfg.audio_sock_path, sizeof(cfg.audio_sock_path), "%s", optarg); break;
+            case 1032:
+                if (!parse_u32_checked(optarg, 16000u, 510000u, &cfg.audio_bitrate_bps)) {
+                    fprintf(stderr, "Invalid --audio-bitrate: %s\n", optarg);
+                    return 2;
+                }
+                break;
+            case 1033:
+                if (!parse_u32_checked(optarg, 5u, 20u, &cfg.audio_frame_ms)) {
+                    fprintf(stderr, "Invalid --audio-frame-ms: %s\n", optarg);
+                    return 2;
+                }
+                break;
             case 'h':
                 print_usage(argv[0]);
                 return 0;
@@ -1118,6 +1199,19 @@ int main(int argc, char **argv) {
     if (init_wakeup_pipe() != 0) {
         perror("pipe");
         return 1;
+    }
+
+    if (cfg.mode == GS_MODE_AUDIO_DAEMON) {
+        if (cfg.audio_sock_path[0] == '\0') {
+            fprintf(stderr, "stream-capture: --audio-daemon requires --audio-sock\n");
+            close_wakeup_pipe();
+            return 2;
+        }
+        int arc = gs_run_audio_daemon(cfg.audio_device, cfg.audio_sock_path,
+                                      48000u, 2u, cfg.audio_frame_ms, cfg.audio_bitrate_bps,
+                                      g_stop_pipe[0], &g_stop_requested);
+        close_wakeup_pipe();
+        return arc;
     }
 
     gs_pipeline_runtime_t rt;

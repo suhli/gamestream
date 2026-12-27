@@ -217,6 +217,22 @@ int gs_ipc_decode_frame_meta(const uint8_t *in, size_t len, gs_ipc_frame_meta_t 
     return 0;
 }
 
+void gs_ipc_encode_audio_meta(uint8_t out[GS_IPC_AUDIO_META_SIZE], const gs_ipc_audio_meta_t *meta) {
+    put_u64_le(out + 0,  meta->pts_us);
+    put_u32_le(out + 8,  meta->samples_per_ch);
+    put_u32_le(out + 12, meta->data_len);
+}
+
+int gs_ipc_decode_audio_meta(const uint8_t *in, size_t len, gs_ipc_audio_meta_t *meta) {
+    if (!in || !meta || len < GS_IPC_AUDIO_META_SIZE) {
+        return -1;
+    }
+    meta->pts_us         = get_u64_le(in + 0);
+    meta->samples_per_ch = get_u32_le(in + 8);
+    meta->data_len       = get_u32_le(in + 12);
+    return 0;
+}
+
 size_t gs_ipc_encode_ack(uint8_t *out, size_t cap, int32_t status_code, const char *detail) {
     if (!out || cap < 8u) {
         return 0;

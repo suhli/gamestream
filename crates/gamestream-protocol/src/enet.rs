@@ -5,12 +5,23 @@
 //! `PING`, `SEND_RELIABLE`, `SEND_UNRELIABLE`, `SEND_UNSEQUENCED`, `DISCONNECT`,
 //! `BANDWIDTH_LIMIT`, and `THROTTLE_CONFIGURE`.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, BytesMut};
 
 use crate::ProtocolError;
+
+const MAX_FRAGMENT_TOTAL_LEN: usize = 64 * 1024;
+const MAX_FRAGMENT_COUNT: usize = 64;
+
+#[derive(Debug)]
+struct FragmentAssembly {
+    buf: Vec<u8>,
+    received: Vec<bool>,
+    remaining: usize,
+}
 
 pub const ENET_PROTOCOL_HEADER_FLAG_COMPRESSED: u16 = 1 << 14;
 pub const ENET_PROTOCOL_HEADER_FLAG_SENT_TIME: u16 = 1 << 15;
@@ -65,8 +76,52 @@ struct PeerState {
     mtu: u32,
     outgoing_reliable_seq: Vec<u16>,
     outgoing_unreliable_seq: Vec<u16>,
+    incoming_reliable_window: Vec<Option<(u16, u64)>>,
+    fragments: HashMap<(u8, u16), FragmentAssembly>,
     last_received: Instant,
     connected: bool,
+}
+
+impl PeerState {
+    /// Track per-channel incoming ENet reliable sequence numbers with a 64-entry sliding window.
+    /// Returns `true` if this sequence number is new, `false` if it is a duplicate retransmit.
+    fn mark_incoming_reliable_seq(&mut self, channel_id: u8, seq: u16) -> bool {
+        let ch_idx = channel_id as usize;
+        if ch_idx >= self.incoming_reliable_window.len() {
+            return true;
+        }
+        match self.incoming_reliable_window[ch_idx] {
+            None => {
+                self.incoming_reliable_window[ch_idx] = Some((seq, 1u64));
+                true
+            }
+            Some((max_seq, mask)) => {
+                // Signed 16-bit modular difference handles u16 wraparound
+                let diff = seq.wrapping_sub(max_seq) as i16;
+                if diff > 0 {
+                    let shift = diff as u32;
+                    let new_mask = if shift >= 64 {
+                        1u64
+                    } else {
+                        (mask << shift) | 1u64
+                    };
+                    self.incoming_reliable_window[ch_idx] = Some((seq, new_mask));
+                    true
+                } else {
+                    let back = (-diff) as u32;
+                    if back >= 64 {
+                        return false;
+                    }
+                    let bit = 1u64 << back;
+                    if (mask & bit) != 0 {
+                        return false;
+                    }
+                    self.incoming_reliable_window[ch_idx] = Some((max_seq, mask | bit));
+                    true
+                }
+            }
+        }
+    }
 }
 
 /// Outgoing UDP replies and decoded ENet events produced by handling one datagram.
@@ -265,6 +320,8 @@ impl EnetServer {
                         mtu,
                         outgoing_reliable_seq: vec![1; ch_n],
                         outgoing_unreliable_seq: vec![0; ch_n],
+                        incoming_reliable_window: vec![None; ch_n],
+                        fragments: HashMap::new(),
                         last_received: Instant::now(),
                         connected: true,
                     });
@@ -345,10 +402,105 @@ impl EnetServer {
                     if let Some(peer) = &mut self.peer {
                         if peer.addr == from {
                             peer.last_received = Instant::now();
-                            events.push(EnetEvent::Packet {
-                                channel_id,
-                                payload,
-                            });
+                            if peer.mark_incoming_reliable_seq(channel_id, reliable_seq) {
+                                events.push(EnetEvent::Packet {
+                                    channel_id,
+                                    payload,
+                                });
+                            }
+                        }
+                    }
+                }
+                CMD_SEND_FRAGMENT => {
+                    // ENetProtocolSendFragment body = 20 bytes after 4B command header
+                    if offset + 20 > datagram.len() {
+                        return Err(ProtocolError::MalformedPacket(
+                            "ENet SEND_FRAGMENT header truncated".into(),
+                        ));
+                    }
+                    let start_seq = u16::from_be_bytes([datagram[offset], datagram[offset + 1]]);
+                    let data_len =
+                        u16::from_be_bytes([datagram[offset + 2], datagram[offset + 3]]) as usize;
+                    let frag_count = u32::from_be_bytes([
+                        datagram[offset + 4],
+                        datagram[offset + 5],
+                        datagram[offset + 6],
+                        datagram[offset + 7],
+                    ]) as usize;
+                    let frag_num = u32::from_be_bytes([
+                        datagram[offset + 8],
+                        datagram[offset + 9],
+                        datagram[offset + 10],
+                        datagram[offset + 11],
+                    ]) as usize;
+                    let total_len = u32::from_be_bytes([
+                        datagram[offset + 12],
+                        datagram[offset + 13],
+                        datagram[offset + 14],
+                        datagram[offset + 15],
+                    ]) as usize;
+                    let frag_offset = u32::from_be_bytes([
+                        datagram[offset + 16],
+                        datagram[offset + 17],
+                        datagram[offset + 18],
+                        datagram[offset + 19],
+                    ]) as usize;
+                    offset += 20;
+                    if offset + data_len > datagram.len() {
+                        return Err(ProtocolError::MalformedPacket(
+                            "ENet SEND_FRAGMENT payload truncated".into(),
+                        ));
+                    }
+                    let frag_data = &datagram[offset..offset + data_len];
+                    offset += data_len;
+
+                    if frag_count == 0
+                        || frag_count > MAX_FRAGMENT_COUNT
+                        || frag_num >= frag_count
+                        || total_len == 0
+                        || total_len > MAX_FRAGMENT_TOTAL_LEN
+                        || frag_offset.saturating_add(data_len) > total_len
+                    {
+                        return Err(ProtocolError::MalformedPacket(
+                            "ENet SEND_FRAGMENT invalid bounds".into(),
+                        ));
+                    }
+
+                    if let Some(peer) = &mut self.peer {
+                        if peer.addr == from {
+                            peer.last_received = Instant::now();
+                            if peer.fragments.len() >= 16
+                                && !peer.fragments.contains_key(&(channel_id, start_seq))
+                            {
+                                peer.fragments.clear();
+                            }
+                            let key = (channel_id, start_seq);
+                            let entry =
+                                peer.fragments
+                                    .entry(key)
+                                    .or_insert_with(|| FragmentAssembly {
+                                        buf: vec![0u8; total_len],
+                                        received: vec![false; frag_count],
+                                        remaining: frag_count,
+                                    });
+                            if entry.buf.len() == total_len
+                                && entry.received.len() == frag_count
+                                && !entry.received[frag_num]
+                            {
+                                entry.buf[frag_offset..frag_offset + data_len]
+                                    .copy_from_slice(frag_data);
+                                entry.received[frag_num] = true;
+                                entry.remaining -= 1;
+                            }
+                            let done = entry.remaining == 0;
+                            if done {
+                                if let Some(asm) = peer.fragments.remove(&key) {
+                                    events.push(EnetEvent::Packet {
+                                        channel_id,
+                                        payload: asm.buf,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -372,10 +524,12 @@ impl EnetServer {
                     if let Some(peer) = &mut self.peer {
                         if peer.addr == from {
                             peer.last_received = Instant::now();
-                            events.push(EnetEvent::Packet {
-                                channel_id,
-                                payload,
-                            });
+                            if peer.mark_incoming_reliable_seq(channel_id, reliable_seq) {
+                                events.push(EnetEvent::Packet {
+                                    channel_id,
+                                    payload,
+                                });
+                            }
                         }
                     }
                 }
@@ -399,10 +553,12 @@ impl EnetServer {
                     if let Some(peer) = &mut self.peer {
                         if peer.addr == from {
                             peer.last_received = Instant::now();
-                            events.push(EnetEvent::Packet {
-                                channel_id,
-                                payload,
-                            });
+                            if peer.mark_incoming_reliable_seq(channel_id, reliable_seq) {
+                                events.push(EnetEvent::Packet {
+                                    channel_id,
+                                    payload,
+                                });
+                            }
                         }
                     }
                 }
@@ -551,5 +707,52 @@ mod tests {
         let host_pkt = srv.build_reliable_packet(0, b"rumble").unwrap();
         assert_eq!(host_pkt.0, client);
         assert!(host_pkt.1.len() > 10);
+    }
+
+    #[test]
+    fn enet_reassembles_fragmented_reliable_packet() {
+        let mut srv = EnetServer::new(Duration::from_secs(10));
+        let client: SocketAddr = "127.0.0.1:54322".parse().unwrap();
+
+        let conn_pkt = EnetServer::build_client_connect_datagram(0, 1);
+        srv.handle_datagram(client, &conn_pkt).unwrap();
+
+        let full = b"ANNOUNCE streamid=control/13/0 RTSP/1.0\r\nCSeq: 5\r\n\r\n";
+        let mid = full.len() / 2;
+
+        let build_frag = |seq: u16, frag_num: u32, offset: u32, slice: &[u8]| {
+            let mut pkt = BytesMut::with_capacity(32 + slice.len());
+            pkt.put_u16(ENET_PROTOCOL_HEADER_FLAG_SENT_TIME);
+            pkt.put_u16(20);
+            pkt.put_u8(CMD_SEND_FRAGMENT | ENET_CMD_FLAG_ACKNOWLEDGE);
+            pkt.put_u8(0);
+            pkt.put_u16(seq);
+            pkt.put_u16(1); // start_seq
+            pkt.put_u16(slice.len() as u16);
+            pkt.put_u32(2); // frag_count
+            pkt.put_u32(frag_num);
+            pkt.put_u32(full.len() as u32);
+            pkt.put_u32(offset);
+            pkt.put_slice(slice);
+            pkt.to_vec()
+        };
+
+        let (r1, e1) = srv
+            .handle_datagram(client, &build_frag(1, 0, 0, &full[..mid]))
+            .unwrap();
+        assert_eq!(r1.len(), 1); // ACK
+        assert!(e1.is_empty());
+
+        let (r2, e2) = srv
+            .handle_datagram(client, &build_frag(2, 1, mid as u32, &full[mid..]))
+            .unwrap();
+        assert_eq!(r2.len(), 1); // ACK
+        assert_eq!(
+            e2,
+            vec![EnetEvent::Packet {
+                channel_id: 0,
+                payload: full.to_vec(),
+            }]
+        );
     }
 }

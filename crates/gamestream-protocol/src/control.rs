@@ -66,7 +66,8 @@ pub enum ControlMessage {
 /// and controller connect/disconnect edge tracking (Phase 1: single controller index 0).
 pub struct ControlCodec {
     encryption_key: Option<[u8; 16]>,
-    next_incoming_seq: Option<u32>,
+    max_incoming_seq: Option<u32>,
+    replay_window: u64,
     outgoing_seq: u32,
     active_gamepad_mask: u16,
 }
@@ -75,9 +76,48 @@ impl ControlCodec {
     pub fn new(encryption_key: Option<[u8; 16]>) -> Self {
         Self {
             encryption_key,
-            next_incoming_seq: None,
+            max_incoming_seq: None,
+            replay_window: 0,
             outgoing_seq: 0,
             active_gamepad_mask: 0,
+        }
+    }
+
+    fn check_replay_window(&self, seq: u32) -> bool {
+        let Some(max_seq) = self.max_incoming_seq else {
+            return true;
+        };
+        if seq > max_seq {
+            return true;
+        }
+        let diff = max_seq - seq;
+        if diff >= 64 {
+            return false;
+        }
+        (self.replay_window & (1u64 << diff)) == 0
+    }
+
+    fn record_replay_window(&mut self, seq: u32) {
+        match self.max_incoming_seq {
+            None => {
+                self.max_incoming_seq = Some(seq);
+                self.replay_window = 1u64;
+            }
+            Some(max_seq) if seq > max_seq => {
+                let shift = seq - max_seq;
+                self.replay_window = if shift >= 64 {
+                    1u64
+                } else {
+                    (self.replay_window << shift) | 1u64
+                };
+                self.max_incoming_seq = Some(seq);
+            }
+            Some(max_seq) => {
+                let diff = max_seq - seq;
+                if diff < 64 {
+                    self.replay_window |= 1u64 << diff;
+                }
+            }
         }
     }
 
@@ -118,17 +158,15 @@ impl ControlCodec {
                 ));
             }
             let seq = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-            if let Some(expected_min) = self.next_incoming_seq {
-                if seq < expected_min {
-                    return Err(ProtocolError::ReplayDetected(seq));
-                }
+            if !self.check_replay_window(seq) {
+                return Err(ProtocolError::ReplayDetected(seq));
             }
             let mut tag = [0u8; 16];
             tag.copy_from_slice(&data[8..24]);
             let ct = &data[24..4 + declared_len];
             let iv = gcm_stream_iv(seq, b'C', b'C');
             let pt = aes_128_gcm_decrypt(key, &iv, ct, &tag)?;
-            self.next_incoming_seq = Some(seq.wrapping_add(1));
+            self.record_replay_window(seq);
             pt
         } else if self.encryption_key.is_some() {
             return Err(ProtocolError::Crypto(

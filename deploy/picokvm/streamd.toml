@@ -24,13 +24,14 @@ session_timeout_secs = 15
 source = "rv1106"
 encoder = "passthrough"
 codec = "h264"
-enable_h265 = false
+enable_h265 = true
+encrypt_video = false
 width = 1920
 height = 1080
 fps = 60
 bitrate_kbps = 15000
 fec_percentage = 20
-max_queue_frames = 2
+max_queue_frames = 1
 
 [rv1106]
 capture_binary = "./stream-capture"
@@ -38,13 +39,14 @@ video_device = "/dev/video0"
 subdev_device = "/dev/v4l-subdev2"
 hdmi_status_file = "/sys/kernel/debug/4-0050/hdmirx/status"
 capture_buffers = 3
-encoder_buffers = 3
-gop = 60
+encoder_buffers = 2
+hdmi_audio_device = "hw:0,0"
+gop = 300
 low_latency = true
 rc_mode = "cbr"
 allow_hw_scale = false
 venc_channel = 0
-enable_h265 = false
+enable_h265 = true
 max_restart_attempts = 5
 restart_base_backoff_ms = 250
 restart_max_backoff_ms = 4000
@@ -53,7 +55,7 @@ frame_read_timeout_ms = 500
 
 [audio]
 enabled = true
-source = "test-silence"
+source = "rv1106"
 fec_enabled = true
 max_queue_packets = 8
 

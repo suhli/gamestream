@@ -458,40 +458,10 @@ int gs_v4l2_streamoff(gs_v4l2_ctx_t *ctx) {
     return r;
 }
 
-int gs_v4l2_dqbuf_wait(gs_v4l2_ctx_t *ctx, int wakeup_fd, int timeout_ms,
-                       uint32_t *out_index, int *out_fd, uint32_t *out_bytesused,
-                       uint64_t *out_timestamp_us) {
+int gs_v4l2_dqbuf_nonblock(gs_v4l2_ctx_t *ctx,
+                           uint32_t *out_index, int *out_fd, uint32_t *out_bytesused,
+                           uint64_t *out_timestamp_us) {
     if (ctx->video_fd < 0) {
-        return -1;
-    }
-
-    struct pollfd pfds[2];
-    nfds_t nfds = 1;
-    pfds[0].fd = ctx->video_fd;
-    pfds[0].events = POLLIN;
-    pfds[0].revents = 0;
-    if (wakeup_fd >= 0) {
-        pfds[1].fd = wakeup_fd;
-        pfds[1].events = POLLIN;
-        pfds[1].revents = 0;
-        nfds = 2;
-    }
-
-    int pr;
-    do {
-        pr = poll(pfds, nfds, timeout_ms);
-    } while (pr < 0 && errno == EINTR);
-
-    if (pr < 0) {
-        return -1;
-    }
-    if (pr == 0) {
-        return 0;
-    }
-    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
-        return 0;
-    }
-    if (pfds[0].revents & (POLLERR | POLLNVAL)) {
         return -1;
     }
 
@@ -532,4 +502,44 @@ int gs_v4l2_dqbuf_wait(gs_v4l2_ctx_t *ctx, int wakeup_fd, int timeout_ms,
         return 2;
     }
     return 1;
+}
+
+int gs_v4l2_dqbuf_wait(gs_v4l2_ctx_t *ctx, int wakeup_fd, int timeout_ms,
+                       uint32_t *out_index, int *out_fd, uint32_t *out_bytesused,
+                       uint64_t *out_timestamp_us) {
+    if (ctx->video_fd < 0) {
+        return -1;
+    }
+
+    struct pollfd pfds[2];
+    nfds_t nfds = 1;
+    pfds[0].fd = ctx->video_fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (wakeup_fd >= 0) {
+        pfds[1].fd = wakeup_fd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        nfds = 2;
+    }
+
+    int pr;
+    do {
+        pr = poll(pfds, nfds, timeout_ms);
+    } while (pr < 0 && errno == EINTR);
+
+    if (pr < 0) {
+        return -1;
+    }
+    if (pr == 0) {
+        return 0;
+    }
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+        return 0;
+    }
+    if (pfds[0].revents & (POLLERR | POLLNVAL)) {
+        return -1;
+    }
+
+    return gs_v4l2_dqbuf_nonblock(ctx, out_index, out_fd, out_bytesused, out_timestamp_us);
 }

@@ -37,34 +37,34 @@ impl GfTables {
     }
 
     #[inline]
-    fn mul(&self, a: u8, b: u8) -> u8 {
-        if a == 0 || b == 0 {
-            0
-        } else {
-            self.exp[self.log[a as usize] as usize + self.log[b as usize] as usize]
-        }
-    }
-
-    #[inline]
     fn inv(&self, a: u8) -> u8 {
         debug_assert!(a != 0);
         self.exp[255 - self.log[a as usize] as usize]
     }
-
-    #[inline]
-    fn pow(&self, a: u8, p: usize) -> u8 {
-        if p == 0 {
-            return 1;
-        }
-        if a == 0 {
-            return 0;
-        }
-        let idx = (self.log[a as usize] as usize * p) % 255;
-        self.exp[idx]
-    }
 }
 
 static GF: GfTables = GfTables::build();
+
+/// Precomputed 256x256 GF(2^8) multiplication table (64 KiB in `.rodata`).
+/// For any fixed scalar `coeff`, `&GF_MUL[coeff as usize]` is only 256 bytes (4 L1 cache lines),
+/// enabling branchless single-lookup byte accumulation without division or `log`/`exp` indirection.
+const fn build_mul_table() -> [[u8; 256]; 256] {
+    let gf = GfTables::build();
+    let mut tbl = [[0u8; 256]; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        let log_a = gf.log[a] as usize;
+        let mut b = 1usize;
+        while b < 256 {
+            tbl[a][b] = gf.exp[log_a + gf.log[b] as usize];
+            b += 1;
+        }
+        a += 1;
+    }
+    tbl
+}
+
+static GF_MUL: [[u8; 256]; 256] = build_mul_table();
 
 /// Systematic Reed-Solomon(k = `data_shards`, m = `parity_shards`) codec over GF(2^8).
 #[derive(Debug, Clone)]
@@ -87,23 +87,39 @@ impl ReedSolomonCodec {
             )));
         }
 
-        // Build Vandermonde matrix V (total x data_shards): V[r][c] = r^c (with 0^0 = 1).
+        // Build top k x k Vandermonde submatrix V_top[r][c] = r^c (with 0^0 = 1).
         // Matches Luigi Rizzo / moonlight-common-c rs.c Vandermonde matrix construction.
-        let mut v = vec![0u8; total * data_shards];
-        for r in 0..total {
-            for c in 0..data_shards {
-                v[r * data_shards + c] = if r == 0 && c == 0 {
-                    1
-                } else {
-                    GF.pow(r as u8, c)
-                };
+        let mut top = vec![0u8; data_shards * data_shards];
+        top[0] = 1; // row 0: [1, 0, 0, ...]
+        for r in 1..data_shards {
+            let row = &mut top[r * data_shards..(r + 1) * data_shards];
+            let mul_r = &GF_MUL[r];
+            let mut val = 1u8;
+            for cell in row.iter_mut() {
+                *cell = val;
+                val = mul_r[val as usize];
             }
         }
 
-        // Invert top k x k submatrix of V and multiply V * V_top^{-1} to make top k rows = I_k.
-        let top = v[..data_shards * data_shards].to_vec();
+        // Invert V_top; top k rows of systematic matrix are I_k, bottom m rows are V_parity * V_top^{-1}.
         let top_inv = invert_matrix(&top, data_shards)?;
-        let matrix = mat_mul(&v, total, data_shards, &top_inv, data_shards);
+        let mut matrix = vec![0u8; total * data_shards];
+        for r in 0..data_shards {
+            matrix[r * data_shards + r] = 1;
+        }
+        for p in 0..parity_shards {
+            let r = data_shards + p;
+            let mul_r = &GF_MUL[r];
+            let dst_row = &mut matrix[r * data_shards..(r + 1) * data_shards];
+            let mut val = 1u8;
+            for t in 0..data_shards {
+                if val != 0 {
+                    let inv_row = &top_inv[t * data_shards..(t + 1) * data_shards];
+                    gf_addmul_slice(dst_row, inv_row, val);
+                }
+                val = mul_r[val as usize];
+            }
+        }
 
         Ok(Self {
             data_shards,
@@ -237,78 +253,98 @@ impl ReedSolomonCodec {
 
 #[inline]
 fn gf_addmul_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
+    if coeff == 0 {
+        return;
+    }
+    let len = dst.len().min(src.len());
+    let dst = &mut dst[..len];
+    let src = &src[..len];
     if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        let mut d_chunks = dst.chunks_exact_mut(8);
+        let mut s_chunks = src.chunks_exact(8);
+        for (d, s) in d_chunks.by_ref().zip(s_chunks.by_ref()) {
+            let dv = u64::from_ne_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+            let sv = u64::from_ne_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            d.copy_from_slice(&(dv ^ sv).to_ne_bytes());
+        }
+        for (d, &s) in d_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(s_chunks.remainder())
+        {
             *d ^= s;
         }
         return;
     }
-    let log_c = GF.log[coeff as usize] as usize;
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        if s != 0 {
-            *d ^= GF.exp[GF.log[s as usize] as usize + log_c];
-        }
+    let tbl: &[u8; 256] = &GF_MUL[coeff as usize];
+    let mut d_chunks = dst.chunks_exact_mut(4);
+    let mut s_chunks = src.chunks_exact(4);
+    for (d, s) in d_chunks.by_ref().zip(s_chunks.by_ref()) {
+        d[0] ^= tbl[s[0] as usize];
+        d[1] ^= tbl[s[1] as usize];
+        d[2] ^= tbl[s[2] as usize];
+        d[3] ^= tbl[s[3] as usize];
     }
-}
-
-fn mat_mul(a: &[u8], a_rows: usize, a_cols: usize, b: &[u8], b_cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; a_rows * b_cols];
-    for r in 0..a_rows {
-        for c in 0..b_cols {
-            let mut acc = 0u8;
-            for k in 0..a_cols {
-                acc ^= GF.mul(a[r * a_cols + k], b[k * b_cols + c]);
-            }
-            out[r * b_cols + c] = acc;
-        }
+    for (d, &s) in d_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(s_chunks.remainder())
+    {
+        *d ^= tbl[s as usize];
     }
-    out
 }
 
 fn invert_matrix(mat: &[u8], n: usize) -> Result<Vec<u8>, ProtocolError> {
-    let mut aug = vec![0u8; n * 2 * n];
+    let row_w = 2 * n;
+    let mut aug = vec![0u8; n * row_w];
     for r in 0..n {
-        aug[r * 2 * n..r * 2 * n + n].copy_from_slice(&mat[r * n..(r + 1) * n]);
-        aug[r * 2 * n + n + r] = 1;
+        aug[r * row_w..r * row_w + n].copy_from_slice(&mat[r * n..(r + 1) * n]);
+        aug[r * row_w + n + r] = 1;
     }
 
     for col in 0..n {
         let mut pivot_row = col;
-        while pivot_row < n && aug[pivot_row * 2 * n + col] == 0 {
+        while pivot_row < n && aug[pivot_row * row_w + col] == 0 {
             pivot_row += 1;
         }
         if pivot_row == n {
             return Err(ProtocolError::Fec("singular matrix in RS inversion".into()));
         }
         if pivot_row != col {
-            for c in 0..2 * n {
-                aug.swap(col * 2 * n + c, pivot_row * 2 * n + c);
+            let (first, second) = aug.split_at_mut(pivot_row * row_w);
+            first[col * row_w + col..(col + 1) * row_w].swap_with_slice(&mut second[col..row_w]);
+        }
+
+        let inv_pivot = GF.inv(aug[col * row_w + col]);
+        if inv_pivot != 1 {
+            let mul_inv = &GF_MUL[inv_pivot as usize];
+            for cell in &mut aug[col * row_w + col..(col + 1) * row_w] {
+                *cell = mul_inv[*cell as usize];
             }
         }
 
-        let inv_pivot = GF.inv(aug[col * 2 * n + col]);
-        for c in 0..2 * n {
-            aug[col * 2 * n + c] = GF.mul(aug[col * 2 * n + c], inv_pivot);
-        }
+        // Split `aug` around pivot row `col` so we can eliminate all other rows with slice ops.
+        let (above, rest) = aug.split_at_mut(col * row_w);
+        let (pivot_full, below) = rest.split_at_mut(row_w);
+        let pivot_tail = &pivot_full[col..row_w];
 
-        for r in 0..n {
-            if r == col {
-                continue;
+        for row in above.chunks_exact_mut(row_w) {
+            let factor = row[col];
+            if factor != 0 {
+                gf_addmul_slice(&mut row[col..row_w], pivot_tail, factor);
             }
-            let factor = aug[r * 2 * n + col];
-            if factor == 0 {
-                continue;
-            }
-            for c in 0..2 * n {
-                let sub = GF.mul(factor, aug[col * 2 * n + c]);
-                aug[r * 2 * n + c] ^= sub;
+        }
+        for row in below.chunks_exact_mut(row_w) {
+            let factor = row[col];
+            if factor != 0 {
+                gf_addmul_slice(&mut row[col..row_w], pivot_tail, factor);
             }
         }
     }
 
     let mut inv = vec![0u8; n * n];
     for r in 0..n {
-        inv[r * n..(r + 1) * n].copy_from_slice(&aug[r * 2 * n + n..r * 2 * n + 2 * n]);
+        inv[r * n..(r + 1) * n].copy_from_slice(&aug[r * row_w + n..r * row_w + row_w]);
     }
     Ok(inv)
 }
@@ -319,8 +355,8 @@ mod tests {
 
     #[test]
     fn rs_recovers_arbitrary_erased_shards() {
-        // Test RS(8, 3) video block and RS(4, 2) audio block
-        for &(k, m) in &[(4usize, 2usize), (8, 3), (20, 4)] {
+        // Test RS(8, 3) video block, RS(4, 2) audio block, and large IDR block sizes
+        for &(k, m) in &[(4usize, 2usize), (8, 3), (20, 4), (48, 10)] {
             let rs = ReedSolomonCodec::new(k, m).unwrap();
             let orig: Vec<Vec<u8>> = (0..k)
                 .map(|i| {

@@ -8,6 +8,7 @@
 #define GS_DEFAULT_VIDEO_DEV        "/dev/video0"
 #define GS_DEFAULT_SUBDEV_DEV       "/dev/v4l-subdev2"
 #define GS_DEFAULT_HDMI_STATUS_FILE "/sys/kernel/debug/4-0050/hdmirx/status"
+#define GS_DEFAULT_AUDIO_DEV        "hw:0,0"
 
 #define GS_DEFAULT_WIDTH            1920u
 #define GS_DEFAULT_HEIGHT           1080u
@@ -22,7 +23,8 @@ typedef enum gs_run_mode {
     GS_MODE_DAEMON = 0,
     GS_MODE_PROBE,
     GS_MODE_CAPTURE_TEST,
-    GS_MODE_BENCHMARK
+    GS_MODE_BENCHMARK,
+    GS_MODE_AUDIO_DAEMON
 } gs_run_mode_t;
 
 typedef struct gs_capture_config {
@@ -36,6 +38,12 @@ typedef struct gs_capture_config {
     /* IPC socket paths (daemon mode) */
     char ctrl_sock_path[256];
     char data_sock_path[256];
+
+    /* Audio daemon options (--audio-daemon) */
+    char audio_device[128];
+    char audio_sock_path[256];
+    uint32_t audio_bitrate_bps;
+    uint32_t audio_frame_ms;
 
     /* Standalone test/benchmark options */
     char output_path[256];

@@ -60,8 +60,11 @@ thiserror = "2.0"
 anyhow = "1.0"
 
 [profile.release]
-opt-level = "z"
+opt-level = 2
 lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release.package.gamestream-protocol]
+opt-level = 3

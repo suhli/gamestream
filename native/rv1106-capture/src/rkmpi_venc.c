@@ -457,13 +457,13 @@ int gs_rkmpi_venc_start(gs_rkmpi_ctx_t *ctx,
             rc_param.stParamH265.u32MaxQp = 46;
             rc_param.stParamH265.u32MinIQp = 16;
             rc_param.stParamH265.u32MaxIQp = 44;
-            rc_param.stParamH265.s32MaxReEncodeTimes = low_latency ? 1 : 2;
+            rc_param.stParamH265.s32MaxReEncodeTimes = low_latency ? 0 : 2;
         } else {
             rc_param.stParamH264.u32MinQp = 16;
             rc_param.stParamH264.u32MaxQp = 46;
             rc_param.stParamH264.u32MinIQp = 16;
             rc_param.stParamH264.u32MaxIQp = 44;
-            rc_param.stParamH264.s32MaxReEncodeTimes = low_latency ? 1 : 2;
+            rc_param.stParamH264.s32MaxReEncodeTimes = low_latency ? 0 : 2;
         }
         (void)RK_MPI_VENC_SetRcParam((VENC_CHN)venc_channel, &rc_param);
     }
@@ -864,6 +864,11 @@ int gs_rkmpi_get_encoded_frame(gs_rkmpi_ctx_t *ctx, int timeout_ms, gs_encoded_f
         return 0;
     }
     if (ret != RK_SUCCESS) {
+        static int s_get_err_log = 0;
+        if (s_get_err_log++ < 5) {
+            fprintf(stderr, "stream-capture: RK_MPI_VENC_GetStream failed: ret=0x%x (%d)\n",
+                    (unsigned)ret, (int)ret);
+        }
         return -1;
     }
 
@@ -873,21 +878,34 @@ int gs_rkmpi_get_encoded_frame(gs_rkmpi_ctx_t *ctx, int timeout_ms, gs_encoded_f
 
     if (stream.u32PackCount == 0u || stream.u32PackCount > GS_VENC_MAX_PACKS) {
         /* Reject malformed or truncated multi-pack stream as a whole */
+        fprintf(stderr, "stream-capture: invalid pack count: %u\n", (unsigned)stream.u32PackCount);
         copy_err = -1;
     } else {
         for (uint32_t i = 0; i < stream.u32PackCount; i++) {
             const VENC_PACK_S *pk = &stream.pstPack[i];
-            if (!pk->pMbBlk || pk->u32Len == 0u || pk->u32Offset >= pk->u32Len) {
+            if (!pk->pMbBlk || pk->u32Len == 0u) {
+                static int s_pk_err_log = 0;
+                if (s_pk_err_log++ < 5) {
+                    fprintf(stderr, "stream-capture: pack[%u] invalid handle/len: mb=%p len=%u offset=%u\n",
+                            (unsigned)i, (void *)pk->pMbBlk, (unsigned)pk->u32Len, (unsigned)pk->u32Offset);
+                }
                 copy_err = -1;
                 break;
             }
             RK_U64 mb_sz = RK_MPI_MB_GetSize(pk->pMbBlk);
-            /* Fail closed on unknown/zero MB size so source bounds are always proven before memcpy. */
+            /* On Rockchip RV1106 RKMPI, RK_MPI_MB_Handle2VirAddr(pMbBlk) already points to the
+             * frame payload start (u32Offset is informational ringbuf metadata), and
+             * RK_MPI_MB_GetSize(pMbBlk) returns the frame slice size (>= u32Len). */
             if (mb_sz == 0u || (uint64_t)pk->u32Len > (uint64_t)mb_sz) {
+                static int s_mb_err_log = 0;
+                if (s_mb_err_log++ < 5) {
+                    fprintf(stderr, "stream-capture: pack[%u] mb bounds check failed: mb_sz=%llu offset=%u len=%u\n",
+                            (unsigned)i, (unsigned long long)mb_sz, (unsigned)pk->u32Offset, (unsigned)pk->u32Len);
+                }
                 copy_err = -1;
                 break;
             }
-            size_t part = (size_t)(pk->u32Len - pk->u32Offset);
+            size_t part = (size_t)pk->u32Len;
             if (part > GS_IPC_MAX_DATA_PAYLOAD - total_len) {
                 copy_err = -1;
                 break;
@@ -912,8 +930,8 @@ int gs_rkmpi_get_encoded_frame(gs_rkmpi_ctx_t *ctx, int timeout_ms, gs_encoded_f
                 copy_err = -1;
                 break;
             }
-            uint32_t sz = pk->u32Len - pk->u32Offset;
-            memcpy(out_frame->data + pos, base + pk->u32Offset, sz);
+            uint32_t sz = pk->u32Len;
+            memcpy(out_frame->data + pos, base, sz);
             pos += sz;
         }
         out_frame->len = pos;
@@ -1021,6 +1039,10 @@ int gs_rkmpi_request_idr(gs_rkmpi_ctx_t *ctx, bool instant) {
         return -EAGAIN;
     }
     RK_S32 ret = RK_MPI_VENC_RequestIDR(ctx->venc_chn, instant ? RK_TRUE : RK_FALSE);
+    if (ret != RK_SUCCESS && instant) {
+        /* Rockchip RV1106 Rockit VENC may reject bInstant=RK_TRUE; fall back to RK_FALSE. */
+        ret = RK_MPI_VENC_RequestIDR(ctx->venc_chn, RK_FALSE);
+    }
     pthread_mutex_unlock(&ctx->venc_lock);
     return (ret == RK_SUCCESS) ? 0 : -EIO;
 }

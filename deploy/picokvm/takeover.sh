@@ -119,6 +119,10 @@ get_ppid() {
     awk '/^PPid:/ {print $2; exit}' "/proc/$1/status" 2>/dev/null || echo 0
 }
 
+proc_start_time() {
+    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}' || true
+}
+
 is_exact_supervisor_pid() {
     pid="$1"
     [ -r "/proc/${pid}/comm" ] || return 1
@@ -182,6 +186,38 @@ find_unique_verified_init_script() {
         echo "ERROR: Ambiguous vendor init scripts matched (${match_count}):${matches}" >&2
     fi
     return 1
+}
+
+find_verified_rklunch_app() {
+    sup_exe="$1"
+    sup_base="$(basename "$sup_exe")"
+    init_f="/etc/init.d/S21appinit"
+    lunch_f="/oem/usr/bin/RkLunch.sh"
+    stop_f="/oem/usr/bin/RkLunch-stop.sh"
+
+    [ -f "$init_f" ] && [ -x "$init_f" ] && [ ! -L "$init_f" ] || return 1
+    [ -f "$lunch_f" ] && [ ! -L "$lunch_f" ] || return 1
+    [ -f "$stop_f" ] && [ ! -L "$stop_f" ] || return 1
+
+    # Verify S21appinit delegates start/stop to RkLunch.sh and RkLunch-stop.sh
+    init_stripped="$(sed 's/#.*$//' "$init_f" 2>/dev/null || true)"
+    printf '%s\n' "$init_stripped" | grep -q '/oem/usr/bin/RkLunch\.sh' || return 1
+    printf '%s\n' "$init_stripped" | grep -q '/oem/usr/bin/RkLunch-stop\.sh' || return 1
+
+    # Verify RkLunch.sh explicitly launches the exact running supervisor executable
+    lunch_stripped="$(sed 's/#.*$//' "$lunch_f" 2>/dev/null || true)"
+    printf '%s\n' "$lunch_stripped" | grep -qE "(^|[^A-Za-z0-9_/-])${sup_exe}([^A-Za-z0-9_.-]|$)" || return 1
+
+    # Verify RkLunch-stop.sh references graceful stop of supervisor basename without SIGKILL
+    stop_stripped="$(sed 's/#.*$//' "$stop_f" 2>/dev/null || true)"
+    printf '%s\n' "$stop_stripped" | grep -qE "(^|[^A-Za-z0-9_/-])${sup_base}([^A-Za-z0-9_.-]|$)" || return 1
+    if printf '%s\n' "$stop_stripped" | grep -qE 'kill(all)?[[:space:]]+(-9|-KILL|-s[[:space:]]+(KILL|9))'; then
+        echo "WARNING: Rejecting $stop_f because it contains SIGKILL/kill -9." >&2
+        return 1
+    fi
+
+    printf '%s\n' "$init_f"
+    return 0
 }
 
 echo "=== GameStream Safe Vendor Takeover (op=${OP_ID}) ==="
@@ -253,11 +289,25 @@ for spid in $sup_pids; do
     fi
 done
 
-# Locate UNIQUE verified /etc/init.d/S* script bound to this exact supervisor executable
+# Locate UNIQUE verified /etc/init.d/S* script bound to this exact supervisor executable,
+# or fall back to verified Luckfox PicoKVM S21appinit + /oem/usr/bin/RkLunch.sh topology.
+TAKEOVER_MODE=""
 kvm_init="$(find_unique_verified_init_script "$sup_exe" || true)"
-echo "Verified init script : ${kvm_init:-none}"
-if [ -z "$kvm_init" ]; then
-    echo "ERROR: Could not locate a unique verified /etc/init.d/S* init script bound to '$sup_exe' (with start)/stop) and no SIGKILL)." >&2
+rklunch_script=""
+if [ -n "$kvm_init" ]; then
+    TAKEOVER_MODE="init_script"
+    echo "Verified init script : ${kvm_init} (mode=init_script)"
+else
+    kvm_init="$(find_verified_rklunch_app "$sup_exe" || true)"
+    if [ -n "$kvm_init" ]; then
+        TAKEOVER_MODE="rklunch_app"
+        rklunch_script="/oem/usr/bin/RkLunch.sh"
+        echo "Verified init script : ${kvm_init} -> ${rklunch_script} (mode=rklunch_app; avoiding udhcpc/eth0 disruption)"
+    fi
+fi
+
+if [ -z "$TAKEOVER_MODE" ]; then
+    echo "ERROR: Could not locate a unique verified /etc/init.d/S* init script or verified RkLunch.sh binding for '$sup_exe'." >&2
     echo "Refusing blind stop because safe stop and restoration cannot be guaranteed." >&2
     exit 1
 fi
@@ -295,18 +345,33 @@ fi
 
 # 4. Record verified recovery state BEFORE stopping (atomic write in 0700 dir)
 umask 077
-printf 'OP_ID=%s\nTAKEOVER_MODE=init_script\nTAKEOVER_STATUS=stopping\nINIT_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
-    "$OP_ID" "$kvm_init" "$sup_exe" > "${STATE_FILE}.tmp"
+printf 'OP_ID=%s\nTAKEOVER_MODE=%s\nTAKEOVER_STATUS=stopping\nINIT_SCRIPT=%s\nRKLUNCH_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
+    "$OP_ID" "$TAKEOVER_MODE" "$kvm_init" "$rklunch_script" "$sup_exe" > "${STATE_FILE}.tmp"
 mv "${STATE_FILE}.tmp" "$STATE_FILE"
 
-# 5. Stop via verified init script; NEVER downgrade non-zero exit to success
-echo "Stopping vendor service via: $kvm_init stop"
-if ! "$kvm_init" stop; then
-    printf 'OP_ID=%s\nTAKEOVER_MODE=init_script\nTAKEOVER_STATUS=partial\nINIT_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
-        "$OP_ID" "$kvm_init" "$sup_exe" > "${STATE_FILE}.tmp"
-    mv "${STATE_FILE}.tmp" "$STATE_FILE"
-    echo "ERROR: $kvm_init stop exited non-zero. State marked partial at $STATE_FILE; run ./restore.sh or inspect manually." >&2
-    exit 1
+# 5. Stop gracefully; NEVER send SIGKILL and NEVER downgrade non-zero exit to success
+if [ "$TAKEOVER_MODE" = "init_script" ]; then
+    echo "Stopping vendor service via: $kvm_init stop"
+    if ! "$kvm_init" stop; then
+        printf 'OP_ID=%s\nTAKEOVER_MODE=%s\nTAKEOVER_STATUS=partial\nINIT_SCRIPT=%s\nRKLUNCH_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
+            "$OP_ID" "$TAKEOVER_MODE" "$kvm_init" "$rklunch_script" "$sup_exe" > "${STATE_FILE}.tmp"
+        mv "${STATE_FILE}.tmp" "$STATE_FILE"
+        echo "ERROR: $kvm_init stop exited non-zero. State marked partial at $STATE_FILE; run ./restore.sh or inspect manually." >&2
+        exit 1
+    fi
+else
+    # rklunch_app mode: send graceful SIGTERM ONLY to verified supervisor PID(s),
+    # avoiding RkLunch-stop.sh's 'killall udhcpc' which disrupts board networking.
+    echo "Stopping verified vendor supervisor via graceful SIGTERM (PIDs: $sup_pids)..."
+    for spid in $sup_pids; do
+        if ! kill -TERM "$spid"; then
+            printf 'OP_ID=%s\nTAKEOVER_MODE=%s\nTAKEOVER_STATUS=partial\nINIT_SCRIPT=%s\nRKLUNCH_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
+                "$OP_ID" "$TAKEOVER_MODE" "$kvm_init" "$rklunch_script" "$sup_exe" > "${STATE_FILE}.tmp"
+            mv "${STATE_FILE}.tmp" "$STATE_FILE"
+            echo "ERROR: Failed to send SIGTERM to supervisor PID $spid. State marked partial at $STATE_FILE." >&2
+            exit 1
+        fi
+    done
 fi
 
 # Wait up to WAIT_SECS for supervisor, video/subdev holders, AND watchdog holders to exit cleanly
@@ -332,8 +397,8 @@ final_wd0="$(find_fd_holder_pids /dev/watchdog)"
 final_wd1="$(find_fd_holder_pids /dev/watchdog0)"
 
 if [ -n "$final_sup" ] || [ -n "$final_v" ] || [ -n "$final_s" ] || [ -n "$final_wd0" ] || [ -n "$final_wd1" ]; then
-    printf 'OP_ID=%s\nTAKEOVER_MODE=init_script\nTAKEOVER_STATUS=partial\nINIT_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
-        "$OP_ID" "$kvm_init" "$sup_exe" > "${STATE_FILE}.tmp"
+    printf 'OP_ID=%s\nTAKEOVER_MODE=%s\nTAKEOVER_STATUS=partial\nINIT_SCRIPT=%s\nRKLUNCH_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
+        "$OP_ID" "$TAKEOVER_MODE" "$kvm_init" "$rklunch_script" "$sup_exe" > "${STATE_FILE}.tmp"
     mv "${STATE_FILE}.tmp" "$STATE_FILE"
     echo "ERROR: Graceful takeover incomplete after ${WAIT_SECS}s!" >&2
     echo "  Remaining supervisor : $(describe_pids "$final_sup")" >&2
@@ -344,9 +409,35 @@ if [ -n "$final_sup" ] || [ -n "$final_v" ] || [ -n "$final_s" ] || [ -n "$final
     exit 1
 fi
 
-printf 'OP_ID=%s\nTAKEOVER_MODE=init_script\nTAKEOVER_STATUS=complete\nINIT_SCRIPT=%s\nSUPERVISOR_EXE=%s\n' \
-    "$OP_ID" "$kvm_init" "$sup_exe" > "${STATE_FILE}.tmp"
+wdog_feeder_pid=""
+wdog_feeder_start=""
+if [ -n "$all_wdog_pids" ]; then
+    wdog_bin=""
+    if [ -x /sbin/watchdog ]; then
+        wdog_bin="/sbin/watchdog"
+    elif command -v watchdog >/dev/null 2>&1; then
+        wdog_bin="$(command -v watchdog)"
+    fi
+    if [ -n "$wdog_bin" ] && [ -c /dev/watchdog ]; then
+        echo "Starting handoff watchdog feeder ($wdog_bin -F -t 5 /dev/watchdog) to prevent dw_wdt hardware reboot..."
+        nohup "$wdog_bin" -F -t 5 /dev/watchdog >/dev/null 2>&1 </dev/null &
+        wdog_feeder_pid=$!
+        sleep 1
+        if kill -0 "$wdog_feeder_pid" 2>/dev/null; then
+            wdog_feeder_start="$(proc_start_time "$wdog_feeder_pid")"
+            echo "Watchdog feeder active (PID ${wdog_feeder_pid}, feeding /dev/watchdog every 5s)."
+        else
+            echo "WARNING: Watchdog feeder exited immediately; board may reboot if dw_wdt cannot be disarmed." >&2
+            wdog_feeder_pid=""
+        fi
+    else
+        echo "WARNING: /sbin/watchdog not found; cannot hand off hardware watchdog feeding." >&2
+    fi
+fi
+
+printf 'OP_ID=%s\nTAKEOVER_MODE=%s\nTAKEOVER_STATUS=complete\nINIT_SCRIPT=%s\nRKLUNCH_SCRIPT=%s\nSUPERVISOR_EXE=%s\nWDOG_FEEDER_PID=%s\nWDOG_FEEDER_START=%s\n' \
+    "$OP_ID" "$TAKEOVER_MODE" "$kvm_init" "$rklunch_script" "$sup_exe" "$wdog_feeder_pid" "$wdog_feeder_start" > "${STATE_FILE}.tmp"
 mv "${STATE_FILE}.tmp" "$STATE_FILE"
 
-echo "Takeover complete: supervisor exited cleanly and $VIDEO_DEV / $SUBDEV_DEV / watchdog* are free."
+echo "Takeover complete: supervisor exited cleanly and $VIDEO_DEV / $SUBDEV_DEV are free."
 echo "Recovery state saved : $STATE_FILE (run ./restore.sh to restore vendor KVM)."

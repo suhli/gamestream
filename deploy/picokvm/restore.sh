@@ -81,14 +81,20 @@ OP_ID=""
 TAKEOVER_MODE=""
 TAKEOVER_STATUS=""
 INIT_SCRIPT=""
+RKLUNCH_SCRIPT=""
 SUPERVISOR_EXE=""
+WDOG_FEEDER_PID=""
+WDOG_FEEDER_START=""
 while IFS='=' read -r k v; do
     case "$k" in
-        OP_ID)           OP_ID="$v" ;;
-        TAKEOVER_MODE)   TAKEOVER_MODE="$v" ;;
-        TAKEOVER_STATUS) TAKEOVER_STATUS="$v" ;;
-        INIT_SCRIPT)     INIT_SCRIPT="$v" ;;
-        SUPERVISOR_EXE)  SUPERVISOR_EXE="$v" ;;
+        OP_ID)             OP_ID="$v" ;;
+        TAKEOVER_MODE)     TAKEOVER_MODE="$v" ;;
+        TAKEOVER_STATUS)   TAKEOVER_STATUS="$v" ;;
+        INIT_SCRIPT)       INIT_SCRIPT="$v" ;;
+        RKLUNCH_SCRIPT)    RKLUNCH_SCRIPT="$v" ;;
+        SUPERVISOR_EXE)    SUPERVISOR_EXE="$v" ;;
+        WDOG_FEEDER_PID)   WDOG_FEEDER_PID="$v" ;;
+        WDOG_FEEDER_START) WDOG_FEEDER_START="$v" ;;
     esac
 done < "$STATE_FILE"
 
@@ -105,27 +111,52 @@ if [ "$TAKEOVER_MODE" = "already_free" ]; then
     exit 0
 fi
 
-if [ "$TAKEOVER_MODE" != "init_script" ] || [ -z "$INIT_SCRIPT" ] || [ -z "$SUPERVISOR_EXE" ]; then
-    echo "ERROR: Invalid takeover state (mode='${TAKEOVER_MODE}', init='${INIT_SCRIPT}', exe='${SUPERVISOR_EXE}')." >&2
-    exit 1
-fi
-
-# Restrict init script strictly to root-owned /etc/init.d/S* non-symlink executable
-case "$INIT_SCRIPT" in
-    /etc/init.d/S*) ;;
-    *)
-        echo "ERROR: Refusing untrusted init script path: $INIT_SCRIPT" >&2
+if [ "$TAKEOVER_MODE" = "init_script" ]; then
+    if [ -z "$INIT_SCRIPT" ] || [ -z "$SUPERVISOR_EXE" ]; then
+        echo "ERROR: Invalid takeover state (mode='${TAKEOVER_MODE}', init='${INIT_SCRIPT}', exe='${SUPERVISOR_EXE}')." >&2
         exit 1
-        ;;
-esac
+    fi
 
-if [ -L "$INIT_SCRIPT" ] || [ ! -f "$INIT_SCRIPT" ] || [ ! -x "$INIT_SCRIPT" ]; then
-    echo "ERROR: Saved init script is missing, symlinked, or not executable: $INIT_SCRIPT" >&2
-    exit 1
-fi
-init_uid="$(stat -c '%u' "$INIT_SCRIPT" 2>/dev/null || ls -ln "$INIT_SCRIPT" | awk '{print $3}')"
-if [ "${init_uid:-999}" != "0" ]; then
-    echo "ERROR: Refusing non-root owned init script $INIT_SCRIPT (uid=${init_uid})." >&2
+    # Restrict init script strictly to root-owned /etc/init.d/S* non-symlink executable
+    case "$INIT_SCRIPT" in
+        /etc/init.d/S*) ;;
+        *)
+            echo "ERROR: Refusing untrusted init script path: $INIT_SCRIPT" >&2
+            exit 1
+            ;;
+    esac
+
+    if [ -L "$INIT_SCRIPT" ] || [ ! -f "$INIT_SCRIPT" ] || [ ! -x "$INIT_SCRIPT" ]; then
+        echo "ERROR: Saved init script is missing, symlinked, or not executable: $INIT_SCRIPT" >&2
+        exit 1
+    fi
+    init_uid="$(stat -c '%u' "$INIT_SCRIPT" 2>/dev/null || ls -ln "$INIT_SCRIPT" | awk '{print $3}')"
+    if [ "${init_uid:-999}" != "0" ]; then
+        echo "ERROR: Refusing non-root owned init script $INIT_SCRIPT (uid=${init_uid})." >&2
+        exit 1
+    fi
+elif [ "$TAKEOVER_MODE" = "rklunch_app" ]; then
+    if [ "$RKLUNCH_SCRIPT" != "/oem/usr/bin/RkLunch.sh" ] || [ -L "$RKLUNCH_SCRIPT" ] || [ ! -f "$RKLUNCH_SCRIPT" ]; then
+        echo "ERROR: Refusing untrusted or missing RkLunch script: '${RKLUNCH_SCRIPT}'." >&2
+        exit 1
+    fi
+    case "$SUPERVISOR_EXE" in
+        /userdata/picokvm/bin/*|/usr/bin/*) ;;
+        *)
+            echo "ERROR: Refusing untrusted supervisor executable path: '${SUPERVISOR_EXE}'." >&2
+            exit 1
+            ;;
+    esac
+    if [ -L "$SUPERVISOR_EXE" ] || [ ! -f "$SUPERVISOR_EXE" ] || [ ! -x "$SUPERVISOR_EXE" ]; then
+        echo "ERROR: Saved supervisor executable is missing, symlinked, or not executable: $SUPERVISOR_EXE" >&2
+        exit 1
+    fi
+    if ! sed 's/#.*$//' "$RKLUNCH_SCRIPT" 2>/dev/null | grep -qE "(^|[^A-Za-z0-9_/-])${SUPERVISOR_EXE}([^A-Za-z0-9_.-]|$)"; then
+        echo "ERROR: $RKLUNCH_SCRIPT no longer references $SUPERVISOR_EXE; refusing blind restart." >&2
+        exit 1
+    fi
+else
+    echo "ERROR: Invalid takeover state (mode='${TAKEOVER_MODE}', init='${INIT_SCRIPT}', exe='${SUPERVISOR_EXE}')." >&2
     exit 1
 fi
 
@@ -133,6 +164,29 @@ fi
 if [ -f "${RUNTIME_DIR}/streamd.pid" ] && [ -x "$SCRIPT_DIR/stop.sh" ]; then
     "$SCRIPT_DIR/stop.sh"
 fi
+
+# 2.5 Release handoff watchdog feeder (graceful SIGTERM only) right before starting vendor supervisor
+proc_start_time() {
+    sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}' || true
+}
+case "${WDOG_FEEDER_PID}:${WDOG_FEEDER_START}" in
+    [0-9]*:[0-9]*)
+        if [ -d "/proc/${WDOG_FEEDER_PID}" ]; then
+            cur_comm="$(cat "/proc/${WDOG_FEEDER_PID}/comm" 2>/dev/null || true)"
+            cur_start="$(proc_start_time "$WDOG_FEEDER_PID")"
+            if [ "$cur_comm" = "watchdog" ] && [ "$cur_start" = "$WDOG_FEEDER_START" ]; then
+                echo "Releasing handoff watchdog feeder (PID ${WDOG_FEEDER_PID}) for vendor supervisor..."
+                kill -TERM "$WDOG_FEEDER_PID" 2>/dev/null || true
+                wi=0
+                while [ "$wi" -lt 5 ]; do
+                    [ -d "/proc/${WDOG_FEEDER_PID}" ] || break
+                    sleep 1
+                    wi=$((wi + 1))
+                done
+            fi
+        fi
+        ;;
+esac
 
 # 3. Restore vendor service and verify the exact expected supervisor executable is running
 find_expected_supervisor() {
@@ -148,10 +202,21 @@ find_expected_supervisor() {
     done
 }
 
-echo "Starting vendor service via: $INIT_SCRIPT start"
-if ! "$INIT_SCRIPT" start; then
-    echo "ERROR: $INIT_SCRIPT start failed; preserving $STATE_FILE for retry." >&2
-    exit 1
+if [ "$TAKEOVER_MODE" = "init_script" ]; then
+    echo "Starting vendor service via: $INIT_SCRIPT start"
+    if ! "$INIT_SCRIPT" start; then
+        echo "ERROR: $INIT_SCRIPT start failed; preserving $STATE_FILE for retry." >&2
+        exit 1
+    fi
+else
+    echo "Restarting verified vendor supervisor directly (preserving eth0/udhcpc): $SUPERVISOR_EXE"
+    (
+        if [ -f /etc/profile.d/RkEnv.sh ]; then
+            # shellcheck disable=SC1091
+            . /etc/profile.d/RkEnv.sh
+        fi
+        nohup "$SUPERVISOR_EXE" >/tmp/kvm_app.log 2>&1 </dev/null &
+    )
 fi
 
 elapsed=0

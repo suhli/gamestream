@@ -81,10 +81,16 @@ int  gs_v4l2_streamon(gs_v4l2_ctx_t *ctx);
 int  gs_v4l2_streamoff(gs_v4l2_ctx_t *ctx);
 
 /* Poll and dequeue one frame with explicit timeout and wakeup_fd cancellation.
- * Returns: 1=frame dequeued, 0=timeout or woken, -1=fatal error. */
+ * Returns: 1=frame dequeued, 2=error/truncated buffer needing requeue, 0=timeout or woken, -1=fatal error. */
 int  gs_v4l2_dqbuf_wait(gs_v4l2_ctx_t *ctx, int wakeup_fd, int timeout_ms,
                         uint32_t *out_index, int *out_fd, uint32_t *out_bytesused,
                         uint64_t *out_timestamp_us);
+
+/* Non-blocking dequeue used to drain stale queued V4L2 frames so VENC always encodes the newest frame.
+ * Returns: 1=frame dequeued, 2=error/truncated buffer needing requeue, 0=no buffer ready (EAGAIN), -1=fatal error. */
+int  gs_v4l2_dqbuf_nonblock(gs_v4l2_ctx_t *ctx,
+                            uint32_t *out_index, int *out_fd, uint32_t *out_bytesused,
+                            uint64_t *out_timestamp_us);
 
 /* Format FOURCC as 4-char printable string (buf >= 5 bytes). */
 void gs_fourcc_to_str(uint32_t fourcc, char buf[5]);

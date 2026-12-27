@@ -131,6 +131,8 @@ done
 mkdir -p "$SCRIPT_DIR/data"
 cd "$SCRIPT_DIR"
 
+export LD_LIBRARY_PATH="/oem/usr/lib:/oem/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
 echo "Starting streamd with config: $CONFIG"
 umask 077
 nohup "$STREAMD_EXE" --config "$CONFIG" >> "$LOGFILE" 2>&1 </dev/null &

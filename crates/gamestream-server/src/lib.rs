@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 #[cfg(feature = "backend-rv1106")]
-use backend_rv1106::Rv1106VideoSource;
+use backend_rv1106::{Rv1106AudioSource, Rv1106VideoSource};
 use backend_test::{
     AudioTestMode, FileVideoSource, LogInputSink, SyntheticAudioSource, SyntheticVideoSource,
 };
@@ -177,9 +177,31 @@ impl BackendFactory for StreamBackendFactory {
         if !config.audio.enabled {
             return Ok(None);
         }
+        if config.audio.source == "rv1106" {
+            #[cfg(feature = "backend-rv1106")]
+            {
+                match Rv1106AudioSource::new(config.rv1106.clone()) {
+                    Ok(src) => return Ok(Some(Box::new(src))),
+                    Err(e) => {
+                        warn!(error = %e, "RV1106 HDMI audio source unavailable; falling back to silence");
+                        return Ok(Some(Box::new(
+                            SyntheticAudioSource::new(AudioTestMode::OpusPassthroughSilence)
+                                .with_pacing(false),
+                        )));
+                    }
+                }
+            }
+            #[cfg(not(feature = "backend-rv1106"))]
+            {
+                return Ok(Some(Box::new(
+                    SyntheticAudioSource::new(AudioTestMode::OpusPassthroughSilence)
+                        .with_pacing(false),
+                )));
+            }
+        }
         let mode = match config.audio.source.as_str() {
             "test-sine" => AudioTestMode::PcmSine { freq_hz: 440 },
-            "unavailable" | "rv1106" => AudioTestMode::Unavailable,
+            "unavailable" => AudioTestMode::Unavailable,
             _ => AudioTestMode::OpusPassthroughSilence,
         };
         Ok(Some(Box::new(
@@ -324,6 +346,13 @@ impl ServerState {
         let max_height = self.config.video.height.clamp(720, 1080);
         let max_fps = self.config.video.fps.clamp(30, 60);
 
+        let encryption_supported = if self.config.video.encrypt_video {
+            gamestream_protocol::encryption_flags::ALL_SUPPORTED
+        } else {
+            gamestream_protocol::encryption_flags::CONTROL_V2
+                | gamestream_protocol::encryption_flags::AUDIO
+        };
+
         HostRtspCapabilities {
             max_width,
             max_height,
@@ -337,6 +366,7 @@ impl ServerState {
             hevc_supported: hevc_ok,
             audio_enabled: self.config.audio.enabled,
             fec_percentage: self.config.video.fec_percentage,
+            encryption_supported,
             ..Default::default()
         }
     }
@@ -589,7 +619,22 @@ pub async fn start_server(
         .map_err(|e| format!("bind HTTPS port {}: {e}", config.https_port))?;
     let rtsp_listener = TcpListener::bind(SocketAddr::new(bind_ip, config.rtsp_port))
         .await
-        .map_err(|e| format!("bind RTSP port {}: {e}", config.rtsp_port))?;
+        .map_err(|e| format!("bind RTSP TCP port {}: {e}", config.rtsp_port))?;
+    let rtsp_bound_port = rtsp_listener.local_addr().unwrap().port();
+    let rtsp_udp_sock = match UdpSocket::bind(SocketAddr::new(bind_ip, rtsp_bound_port)).await {
+        Ok(sock) => Some(Arc::new(sock)),
+        Err(e) if config.rtsp_port == 0 => {
+            warn!(
+                port = rtsp_bound_port,
+                error = %e,
+                "ephemeral RTSP UDP port unavailable; continuing with TCP RTSP only"
+            );
+            None
+        }
+        Err(e) => {
+            return Err(format!("bind RTSP UDP port {}: {e}", rtsp_bound_port));
+        }
+    };
 
     let video_sock = Arc::new(
         UdpSocket::bind(SocketAddr::new(bind_ip, config.video_port))
@@ -684,6 +729,13 @@ pub async fn start_server(
         state.clone(),
         shutdown_rx.clone(),
     )));
+    if let Some(rtsp_udp_sock) = rtsp_udp_sock {
+        tasks.push(tokio::spawn(rtsp_server::run_rtsp_enet_server(
+            rtsp_udp_sock,
+            state.clone(),
+            shutdown_rx.clone(),
+        )));
+    }
 
     if let Some(mgmt) = mgmt_listener {
         tasks.push(tokio::spawn(nvhttp::run_management_server(

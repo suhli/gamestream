@@ -61,7 +61,7 @@ kvm_scp_put "${ARCHIVE}" "${REMOTE_ARCHIVE}"
 echo "=== Verifying SHA256SUMS in staging dir BEFORE activating ${KVM_DEPLOY_DIR} ==="
 kvm_ssh "sh -eu" <<EOF
 mkdir -p '${REMOTE_STAGE}/unpacked'
-tar -xzf '${REMOTE_ARCHIVE}' -C '${REMOTE_STAGE}/unpacked'
+gzip -dc '${REMOTE_ARCHIVE}' | tar -xf - -C '${REMOTE_STAGE}/unpacked'
 cd '${REMOTE_STAGE}/unpacked'
 chmod 0755 streamd stream-capture probe.sh takeover.sh start.sh stop.sh restore.sh
 sha256sum -c SHA256SUMS

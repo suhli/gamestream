@@ -1,14 +1,15 @@
-//! Async TCP RTSP 1.0 server handling Moonlight `OPTIONS`, `DESCRIBE`, `SETUP`,
-//! `ANNOUNCE`, `PLAY`, and `TEARDOWN`.
+//! Async TCP and ENet-over-UDP RTSP 1.0 server handling Moonlight `OPTIONS`, `DESCRIBE`,
+//! `SETUP`, `ANNOUNCE`, `PLAY`, and `TEARDOWN`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use gamestream_protocol::enet::{EnetEvent, EnetServer};
 use gamestream_protocol::rtsp::{
     build_describe_sdp, parse_announce_sdp, RtspMethod, RtspRequest, RtspResponse, SetupTrack,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
@@ -19,7 +20,7 @@ pub async fn run_rtsp_server(
     state: Arc<ServerState>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    info!(addr = %listener.local_addr().unwrap(), "RTSP server listening");
+    info!(addr = %listener.local_addr().unwrap(), "RTSP TCP server listening");
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
@@ -40,19 +41,108 @@ pub async fn run_rtsp_server(
     }
 }
 
+/// ENet-over-UDP RTSP 1.0 server (used by modern Moonlight clients for GFE Gen 7 / 7.1.431.*).
+pub async fn run_rtsp_enet_server(
+    sock: Arc<UdpSocket>,
+    state: Arc<ServerState>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    info!(addr = %sock.local_addr().unwrap(), "RTSP ENet/UDP server listening");
+    let mut enet = EnetServer::new(Duration::from_secs(15));
+    let mut buf = [0u8; 4096];
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            recv_res = sock.recv_from(&mut buf) => {
+                match recv_res {
+                    Ok((n, peer)) => {
+                        match enet.handle_datagram(peer, &buf[..n]) {
+                            Ok((replies, events)) => {
+                                for (dst, pkt) in replies {
+                                    let _ = sock.send_to(&pkt, dst).await;
+                                }
+                                for ev in events {
+                                    match ev {
+                                        EnetEvent::Connected { addr, .. } => {
+                                            debug!(%addr, "RTSP ENet peer connected");
+                                        }
+                                        EnetEvent::Packet { channel_id, payload } => {
+                                            match RtspRequest::parse(&payload) {
+                                                Ok(Some((req, _))) => {
+                                                    info!(
+                                                        method = ?req.method,
+                                                        uri = %req.uri,
+                                                        cseq = req.cseq(),
+                                                        "RTSP (ENet) request"
+                                                    );
+                                                    let resp = handle_rtsp_request(&req, &state).await;
+                                                    if let Some((dst, pkt)) =
+                                                        enet.build_reliable_packet(channel_id, &resp.to_bytes())
+                                                    {
+                                                        let _ = sock.send_to(&pkt, dst).await;
+                                                    }
+                                                }
+                                                Ok(None) => {
+                                                    warn!(len = payload.len(), "incomplete RTSP message inside ENet packet");
+                                                }
+                                                Err(e) => {
+                                                    warn!(error = %e, "invalid RTSP message inside ENet packet");
+                                                }
+                                            }
+                                        }
+                                        EnetEvent::Disconnected { .. } => {
+                                            debug!("RTSP ENet peer disconnected");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                debug!(%peer, error = %e, "RTSP ENet datagram ignored");
+                            }
+                        }
+                    }
+                    Err(e) => warn!(error = %e, "RTSP ENet UDP recv error"),
+                }
+            }
+        }
+    }
+}
+
 async fn handle_rtsp_connection(
     mut stream: TcpStream,
     state: Arc<ServerState>,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
+    let mut handled_any = false;
 
     loop {
         while let Some((req, consumed)) =
             RtspRequest::parse(&buf).map_err(|e| format!("RTSP parse error: {e}"))?
         {
             buf.drain(..consumed);
+            handled_any = true;
+            let close_after = req.method == RtspMethod::Teardown
+                || req.header("x-gs-clientversion").is_some()
+                || req
+                    .header("connection")
+                    .map(|v| v.eq_ignore_ascii_case("close"))
+                    .unwrap_or(false);
+            info!(
+                method = ?req.method,
+                uri = %req.uri,
+                cseq = req.cseq(),
+                close_after,
+                "RTSP (TCP) request"
+            );
             let resp = handle_rtsp_request(&req, &state).await;
+            info!(
+                method = ?req.method,
+                cseq = req.cseq(),
+                status = resp.status_code,
+                "RTSP (TCP) response"
+            );
             stream
                 .write_all(&resp.to_bytes())
                 .await
@@ -62,15 +152,27 @@ async fn handle_rtsp_connection(
                 .await
                 .map_err(|e| format!("RTSP flush: {e}"))?;
 
-            if req.method == RtspMethod::Teardown {
+            // `moonlight-common-c` TCP RTSP opens a fresh TCP socket per request and reads
+            // until EOF before parsing the response; closing immediately avoids error 60 timeout.
+            if close_after {
+                let _ = stream.shutdown().await;
                 return Ok(());
             }
         }
 
-        let n = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut tmp))
-            .await
-            .map_err(|_| "RTSP idle timeout".to_string())?
-            .map_err(|e| format!("RTSP read error: {e}"))?;
+        let idle_timeout = if handled_any {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(10)
+        };
+        let n = match tokio::time::timeout(idle_timeout, stream.read(&mut tmp)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(format!("RTSP read error: {e}")),
+            Err(_) => {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+        };
         if n == 0 {
             return Ok(());
         }

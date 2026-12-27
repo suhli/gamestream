@@ -24,6 +24,7 @@ add_executable(stream-capture
   src/metrics.c
   src/v4l2_hdmi.c
   src/rkmpi_venc.c
+  src/alsa_opus.c
   src/main.c
 )
 
@@ -51,6 +52,7 @@ target_link_directories(stream-capture PRIVATE
 
 target_link_options(stream-capture PRIVATE
   "-Wl,-rpath-link,${SDK_PATH}/media/out/lib"
+  "-Wl,-rpath,/oem/usr/lib:/oem/lib"
 )
 
 target_link_libraries(stream-capture PRIVATE

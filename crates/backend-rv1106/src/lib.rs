@@ -7,16 +7,15 @@
 //!   Sockets using a versioned binary protocol (`ipc` module), keeping raw YUYV/NV12 frames
 //!   strictly inside hardware DMA-BUF memory.
 
+pub mod audio;
 pub mod ipc;
 pub mod source;
 
-use media_core::{
-    AudioConfig, AudioError, AudioFrame, AudioSource, VideoCodec, VideoConfig, VideoEncoder,
-    VideoError, VideoFrame, VideoPayload,
-};
+use media_core::{VideoCodec, VideoConfig, VideoEncoder, VideoError, VideoFrame, VideoPayload};
 use serde::{Deserialize, Serialize};
 
-pub use ipc::{CaptureStatus, SignalEvent};
+pub use audio::Rv1106AudioSource;
+pub use ipc::{AudioFrameMeta, CaptureStatus, SignalEvent};
 pub use source::Rv1106VideoSource;
 
 /// Configuration for the RV1106 dual-process HDMI capture & RKMPI VENC backend (`[rv1106]`).
@@ -137,23 +136,6 @@ impl VideoEncoder for Rv1106VideoEncoder {
                     .into(),
             )),
         }
-    }
-}
-
-/// Reserved placeholder for future RV1106 HDMI I2S ALSA audio capture.
-pub struct Rv1106AudioSource;
-
-impl AudioSource for Rv1106AudioSource {
-    fn name(&self) -> &'static str {
-        "rv1106-hdmi-audio"
-    }
-
-    fn configure(&mut self, _config: &AudioConfig) -> Result<(), AudioError> {
-        Err(AudioError::Unavailable)
-    }
-
-    fn next_frame(&mut self) -> Result<AudioFrame, AudioError> {
-        Err(AudioError::Unavailable)
     }
 }
 

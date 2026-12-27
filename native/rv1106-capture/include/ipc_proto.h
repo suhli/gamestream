@@ -21,6 +21,7 @@ extern "C" {
 #define GS_IPC_STATUS_SIZE       88u
 #define GS_IPC_SIGNAL_SIZE       24u
 #define GS_IPC_FRAME_META_SIZE   48u
+#define GS_IPC_AUDIO_META_SIZE   16u
 
 /* Codec IDs */
 #define GS_CODEC_H264            1u
@@ -71,7 +72,8 @@ enum gs_ipc_msg_type {
     GS_MSG_EVT_STATS        = 0x0203u,
 
     /* stream-capture -> streamd (data channel) */
-    GS_MSG_VIDEO_FRAME      = 0x0301u
+    GS_MSG_VIDEO_FRAME      = 0x0301u,
+    GS_MSG_AUDIO_FRAME      = 0x0302u
 };
 
 typedef struct gs_ipc_header {
@@ -149,6 +151,12 @@ typedef struct gs_ipc_frame_meta {
     uint32_t reserved2;
 } gs_ipc_frame_meta_t;
 
+typedef struct gs_ipc_audio_meta {
+    uint64_t pts_us;
+    uint32_t samples_per_ch;
+    uint32_t data_len;
+} gs_ipc_audio_meta_t;
+
 /* Explicit little-endian encode/decode (no struct-padding dependency). */
 void gs_ipc_encode_header(uint8_t out[GS_IPC_HEADER_SIZE], const gs_ipc_header_t *hdr);
 int  gs_ipc_decode_header(const uint8_t in[GS_IPC_HEADER_SIZE], uint32_t max_payload, gs_ipc_header_t *hdr);
@@ -164,6 +172,9 @@ int  gs_ipc_decode_signal(const uint8_t *in, size_t len, gs_ipc_signal_event_t *
 
 void gs_ipc_encode_frame_meta(uint8_t out[GS_IPC_FRAME_META_SIZE], const gs_ipc_frame_meta_t *meta);
 int  gs_ipc_decode_frame_meta(const uint8_t *in, size_t len, gs_ipc_frame_meta_t *meta);
+
+void gs_ipc_encode_audio_meta(uint8_t out[GS_IPC_AUDIO_META_SIZE], const gs_ipc_audio_meta_t *meta);
+int  gs_ipc_decode_audio_meta(const uint8_t *in, size_t len, gs_ipc_audio_meta_t *meta);
 
 size_t gs_ipc_encode_ack(uint8_t *out, size_t cap, int32_t status_code, const char *detail);
 size_t gs_ipc_encode_error_evt(uint8_t *out, size_t cap, int32_t error_code, uint8_t fatal, const char *msg);

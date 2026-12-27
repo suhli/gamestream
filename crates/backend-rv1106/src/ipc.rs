@@ -21,6 +21,7 @@ pub const IPC_CONFIG_SIZE: usize = 44;
 pub const IPC_STATUS_SIZE: usize = 88;
 pub const IPC_SIGNAL_SIZE: usize = 24;
 pub const IPC_FRAME_META_SIZE: usize = 48;
+pub const IPC_AUDIO_META_SIZE: usize = 16;
 
 pub const CODEC_H264: u8 = 1;
 pub const CODEC_H265: u8 = 2;
@@ -57,6 +58,7 @@ pub enum MsgType {
     EvtStats = 0x0203,
 
     VideoFrame = 0x0301,
+    AudioFrame = 0x0302,
 }
 
 impl MsgType {
@@ -75,6 +77,7 @@ impl MsgType {
             0x0202 => Some(Self::EvtError),
             0x0203 => Some(Self::EvtStats),
             0x0301 => Some(Self::VideoFrame),
+            0x0302 => Some(Self::AudioFrame),
             _ => None,
         }
     }
@@ -621,6 +624,62 @@ impl StreamFrameReader {
             }
         }
     }
+}
+
+/// Audio frame metadata matching `gs_ipc_audio_meta_t` (16 bytes LE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrameMeta {
+    pub pts_us: u64,
+    pub samples_per_ch: u32,
+    pub data_len: u32,
+}
+
+impl AudioFrameMeta {
+    pub fn decode(buf: &[u8]) -> io::Result<Self> {
+        if buf.len() < IPC_AUDIO_META_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "audio frame meta too short",
+            ));
+        }
+        Ok(Self {
+            pts_us: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            samples_per_ch: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            data_len: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
+        })
+    }
+}
+
+/// Decode a complete `AudioFrame` message payload into metadata + raw Opus bytes.
+pub fn decode_audio_frame_message(
+    hdr: &IpcHeader,
+    body: Vec<u8>,
+) -> io::Result<(AudioFrameMeta, Bytes)> {
+    if hdr.msg_type != MsgType::AudioFrame as u16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected audio channel msg_type 0x{:04x}", hdr.msg_type),
+        ));
+    }
+    if body.len() < IPC_AUDIO_META_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "audio frame payload shorter than metadata header",
+        ));
+    }
+    let meta = AudioFrameMeta::decode(&body[..IPC_AUDIO_META_SIZE])?;
+    let expected_data_len = body.len() - IPC_AUDIO_META_SIZE;
+    if meta.data_len as usize != expected_data_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "audio frame data_len {} mismatches envelope {}",
+                meta.data_len, expected_data_len
+            ),
+        ));
+    }
+    let payload = Bytes::from(body).slice(IPC_AUDIO_META_SIZE..);
+    Ok((meta, payload))
 }
 
 /// Decode a complete `VideoFrame` message payload into metadata + raw Annex-B bytes.

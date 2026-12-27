@@ -38,7 +38,7 @@ impl Default for AudioConfig {
             sample_rate: GAMESTREAM_AUDIO_SAMPLE_RATE,
             channels: GAMESTREAM_AUDIO_CHANNELS,
             frame_duration_ms: GAMESTREAM_AUDIO_FRAME_MS,
-            bitrate_bps: 96_000,
+            bitrate_bps: 192_000,
         }
     }
 }
