@@ -77,3 +77,33 @@ nintendo_button_layout = false
 log_level = "info"
 # High-frequency statistics logging disabled by default on single-core Cortex-A7
 stats_log_interval_secs = 0
+
+[web_console]
+# Embedded Web Management Console (separate port from GameStream; NEVER UPnP-mapped).
+# First login requires creating an admin password (no default password).
+enabled = true
+bind_addr = "0.0.0.0"
+port = 8080
+# Allow loopback, RFC1918 LAN, and Tailscale CGNAT/ULA subnets only (blocks public internet IPs).
+allowed_cidrs = [
+  "127.0.0.0/8",
+  "10.0.0.0/8",
+  "172.16.0.0/12",
+  "192.168.0.0/16",
+  "100.64.0.0/10",
+  "::1/128",
+  "fc00::/7",
+  "fe80::/10",
+]
+allowed_interfaces = []
+tls_enabled = false
+session_ttl_secs = 86400
+metrics_interval_ms = 1000
+metrics_history_capacity = 3600
+log_buffer_capacity = 2000
+preview_max_clients = 2
+preview_max_queue_frames = 3
+waker_conf_path = "/userdata/gamestream/data/waker.conf"
+tailscale_socket = "/run/tailscale/tailscaled.sock"
+tailscale_state = "/userdata/tailscale/tailscaled.state"
+scripts_dir = "/userdata/gamestream"

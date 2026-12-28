@@ -23,6 +23,11 @@ if [ -z "${LUCKFOX_SDK_PATH:-}" ]; then
     exit 1
 fi
 
+if [ "${NO_WEB_CONSOLE:-0}" != "1" ] && [ "${SKIP_WEB_BUILD:-0}" != "1" ]; then
+    echo "=== [0/4] Building Web Management Console frontend (web/dist) ==="
+    bash "${REPO_ROOT}/scripts/build-web.sh"
+fi
+
 echo "=== [1/4] Building static Rust streamd (${RUST_TARGET}) ==="
 bash "${REPO_ROOT}/scripts/cross-build-armv7.sh" musleabihf
 STREAMD_BIN="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/${RUST_TARGET}/release/streamd"

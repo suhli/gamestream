@@ -35,7 +35,12 @@ if ! command -v "$CROSS_CC" >/dev/null 2>&1 && [ ! -x "$CROSS_CC" ]; then
 fi
 
 rustup target add "$TARGET"
-cargo build --release --target "$TARGET" -p streamd
+if [ "${NO_WEB_CONSOLE:-0}" = "1" ]; then
+    echo "Building minimal headless streamd (web-console feature disabled)"
+    cargo build --release --target "$TARGET" -p streamd --no-default-features --features "backend-test,backend-rv1106,backend-usb-gadget"
+else
+    cargo build --release --target "$TARGET" -p streamd
+fi
 
 OUT_BIN="${CARGO_TARGET_DIR:-target}/${TARGET}/release/streamd"
 ls -lh "$OUT_BIN"

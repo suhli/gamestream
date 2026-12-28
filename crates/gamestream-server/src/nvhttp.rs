@@ -5,8 +5,9 @@
 //! mTLS peer certificates.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gamestream_protocol::codec_support;
 use gamestream_protocol::pairing::PairStepResult;
@@ -14,6 +15,7 @@ use gamestream_protocol::xml::{
     applist_xml, cancel_xml, error_xml, launch_xml, pair_xml, resume_xml, unpair_xml, ServerInfo,
     HDMI_BOX_ART_PNG,
 };
+use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{watch, Mutex, Notify};
@@ -22,10 +24,32 @@ use tracing::{debug, info, warn};
 
 use crate::ServerState;
 
+/// Non-sensitive metadata about a Moonlight client currently awaiting PIN entry.
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingPinRequestInfo {
+    pub unique_id: String,
+    pub device_name: String,
+    pub client_ip: Option<String>,
+    pub requested_at_unix: u64,
+    pub timeout_secs: u64,
+    pub remaining_secs: u64,
+}
+
+struct ActivePinWait {
+    unique_id: String,
+    device_name: String,
+    client_ip: Option<String>,
+    requested_at_unix: u64,
+    started_at: Instant,
+    timeout: Duration,
+    cancelled: bool,
+}
+
 /// Coordinates interactive PIN submission during Pairing Phase 1 (`getservercert`).
 #[derive(Default)]
 pub struct PinBroker {
     pending_pin: Mutex<Option<String>>,
+    active_wait: Mutex<Option<ActivePinWait>>,
     notify: Notify,
 }
 
@@ -34,30 +58,105 @@ impl PinBroker {
         Self::default()
     }
 
-    /// Submit a 4-digit PIN (called by CLI stdin or Management HTTP API `POST /api/pin`).
+    /// Submit a 4-digit PIN (called by CLI stdin, Management HTTP API, or Web Console).
     pub async fn submit_pin(&self, pin: String) {
         *self.pending_pin.lock().await = Some(pin);
         self.notify.notify_waiters();
     }
 
+    /// Cancel an active pending PIN request (returns true if a request was waiting).
+    pub async fn cancel_pending(&self) -> bool {
+        let mut guard = self.active_wait.lock().await;
+        if let Some(wait) = guard.as_mut() {
+            wait.cancelled = true;
+            self.notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inspect any client currently waiting for PIN entry (never contains any PIN value).
+    pub async fn pending_request(&self) -> Option<PendingPinRequestInfo> {
+        let guard = self.active_wait.lock().await;
+        let w = guard.as_ref()?;
+        if w.cancelled {
+            return None;
+        }
+        let elapsed = w.started_at.elapsed();
+        if elapsed >= w.timeout {
+            return None;
+        }
+        Some(PendingPinRequestInfo {
+            unique_id: w.unique_id.clone(),
+            device_name: w.device_name.clone(),
+            client_ip: w.client_ip.clone(),
+            requested_at_unix: w.requested_at_unix,
+            timeout_secs: w.timeout.as_secs(),
+            remaining_secs: w.timeout.saturating_sub(elapsed).as_secs(),
+        })
+    }
+
     /// Wait up to `timeout` for a PIN submission (or immediately consume a pre-submitted PIN).
     pub async fn wait_for_pin(&self, timeout: Duration) -> Option<String> {
+        self.wait_for_pin_for("unknown", "moonlight", None, timeout)
+            .await
+    }
+
+    /// Wait up to `timeout` for a PIN submission while exposing non-sensitive requester info.
+    pub async fn wait_for_pin_for(
+        &self,
+        unique_id: &str,
+        device_name: &str,
+        client_ip: Option<String>,
+        timeout: Duration,
+    ) -> Option<String> {
+        // Consume pre-submitted PIN immediately if present.
+        if let Some(pin) = self.pending_pin.lock().await.take() {
+            return Some(pin);
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        *self.active_wait.lock().await = Some(ActivePinWait {
+            unique_id: unique_id.to_string(),
+            device_name: device_name.to_string(),
+            client_ip,
+            requested_at_unix: now_unix,
+            started_at: Instant::now(),
+            timeout,
+            cancelled: false,
+        });
+
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
+        let result = loop {
             if let Some(pin) = self.pending_pin.lock().await.take() {
-                return Some(pin);
+                break Some(pin);
+            }
+            if self
+                .active_wait
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|w| w.cancelled)
+            {
+                break None;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
-                return None;
+                break None;
             }
             if tokio::time::timeout(remaining, self.notify.notified())
                 .await
                 .is_err()
             {
-                return None;
+                break None;
             }
-        }
+        };
+
+        *self.active_wait.lock().await = None;
+        result
     }
 }
 
@@ -160,7 +259,7 @@ pub async fn run_http_server(
                     Ok((stream, peer)) => {
                         let st = state.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, None, st, false).await {
+                            if let Err(e) = handle_connection(stream, peer, None, st, false).await {
                                 debug!(%peer, error = %e, "HTTP connection error");
                             }
                         });
@@ -199,7 +298,7 @@ pub async fn run_https_server(
                                         .peer_certificates()
                                         .and_then(|certs| certs.first())
                                         .map(|c| c.as_ref().to_vec());
-                                    if let Err(e) = handle_connection(tls_stream, peer_cert_der, st, false).await {
+                                    if let Err(e) = handle_connection(tls_stream, peer, peer_cert_der, st, false).await {
                                         debug!(%peer, error = %e, "HTTPS connection error");
                                     }
                                 }
@@ -233,7 +332,7 @@ pub async fn run_management_server(
                     Ok((stream, peer)) => {
                         let st = state.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = handle_connection(stream, None, st, true).await {
+                            if let Err(e) = handle_connection(stream, peer, None, st, true).await {
                                 debug!(%peer, error = %e, "mgmt connection error");
                             }
                         });
@@ -249,6 +348,7 @@ pub async fn run_management_server(
 
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
+    peer: SocketAddr,
     peer_cert_der: Option<Vec<u8>>,
     state: Arc<ServerState>,
     is_mgmt: bool,
@@ -257,7 +357,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     let resp = if is_mgmt {
         dispatch_management(req, &state).await
     } else {
-        dispatch_nvhttp(req, peer_cert_der.as_deref(), &state).await
+        dispatch_nvhttp(req, peer, peer_cert_der.as_deref(), &state).await
     };
     stream
         .write_all(&resp.to_bytes())
@@ -381,6 +481,7 @@ fn percent_decode(s: &str) -> String {
 
 async fn dispatch_nvhttp(
     req: HttpRequest,
+    peer: SocketAddr,
     peer_cert_der: Option<&[u8]>,
     state: &Arc<ServerState>,
 ) -> HttpResponse {
@@ -418,7 +519,7 @@ async fn dispatch_nvhttp(
             HttpResponse::xml(info.to_xml())
         }
 
-        "/pair" => handle_pair(&req, is_https, paired_client.is_some(), state).await,
+        "/pair" => handle_pair(&req, peer, is_https, paired_client.is_some(), state).await,
 
         "/unpair" => {
             let uid = req.query.get("uniqueid").cloned().unwrap_or_default();
@@ -478,6 +579,12 @@ async fn dispatch_nvhttp(
             );
             match res {
                 Ok((_session, was_reconnect)) => {
+                    state.sessions.lock().await.set_client_ip(peer.ip());
+                    let _ = state
+                        .paired_clients
+                        .lock()
+                        .await
+                        .touch_last_connected(&client.cert_fingerprint);
                     if was_reconnect {
                         state.metrics.record_session_reconnect();
                         state.stop_active_pipeline().await;
@@ -516,6 +623,7 @@ async fn dispatch_nvhttp(
 
 async fn handle_pair(
     req: &HttpRequest,
+    peer: SocketAddr,
     is_https: bool,
     is_paired_tls: bool,
     state: &Arc<ServerState>,
@@ -562,7 +670,12 @@ async fn handle_pair(
             );
             match state
                 .pin_broker
-                .wait_for_pin(Duration::from_secs(state.config.pairing_timeout_secs))
+                .wait_for_pin_for(
+                    &unique_id,
+                    &device_name,
+                    Some(peer.ip().to_string()),
+                    Duration::from_secs(state.config.pairing_timeout_secs),
+                )
                 .await
             {
                 Some(p) => p,

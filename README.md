@@ -14,8 +14,10 @@ crates/
   gamestream-server/     # nvhttp/mTLS、RTSP 服务、单客户端会话、串流管线、StreamBackendFactory、指标与管理 API
   backend-rv1106/        # RV1106 双进程正式后端：二进制 IPC v1、子进程生命周期监督与指数退避崩溃恢复
   backend-test/          # 通用开发测试后端：循环 H.264/H.265 文件/合成源、测试音频、日志/断言输入、故障注入
-  backend-usb-gadget/    # feature-gated Linux USB Gadget / Switch HID 输入边界（待实机阶段）
+  backend-usb-gadget/    # feature-gated Linux USB Gadget / Switch HID 输入边界
+  web-console/           # 可选内置轻量 Web 管理控制台后端（HTTP/HTTPS、独立认证、SSE/WS、fMP4 预览、指标、日志、ESP32/Tailscale）
   streamd/               # 独立命令行守护进程（TOML + CLI + 单核 Cortex-A7 Tokio 运行时优化）
+web/                     # Svelte 5 + Vite + TypeScript + Tailwind CSS + uPlot 静态管理控制台前端（编译期预压缩嵌入）
 native/
   rv1106-capture/        # 独立 MIT/Apache-2.0 原生 C 采集进程：V4L2 MPLANE+DMABUF、RKMPI VENC、RGA 硬件缩放、诊断 CLI
 deploy/
@@ -25,6 +27,7 @@ deploy/
 scripts/
   prepare-luckfox-sdk.sh # 外部缓存拉取固定版本 Luckfox RV1106 SDK（工具链 + RKMPI/MPP/RGA/libdrm）
   cross-build-armv7.sh   # ARMv7 musl（静态）/ GNU 交叉编译 + ELF/ABI 校验
+  build-web.sh           # 构建并预压缩 Svelte 5 Web 管理控制台静态产物（输出 gzip 体积审计）
   build-package.sh       # 构建并校验完整 dist/gamestream-picokvm-armv7.tar.gz 部署包
   probe-board.sh         # 远程只读硬件/服务/watchdog 探测
   deploy.sh              # 预检空间与动态库，通过 scp -O 部署并校验 SHA256SUMS
@@ -40,6 +43,7 @@ docs/
   compatibility-matrix.md
   architecture.md
   cross-compile.md
+  web-console.md         # Web 管理控制台使用指南、架构、API、安全模型、HDMI 预览选型与指标口径
   verification-status.md
 ```
 

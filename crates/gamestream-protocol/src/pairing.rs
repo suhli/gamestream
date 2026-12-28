@@ -34,6 +34,19 @@ pub struct PairedClient {
     pub name: String,
     pub cert_fingerprint: String,
     pub cert_pem: String,
+    /// Unix timestamp (seconds) when the client completed pairing (if recorded).
+    #[serde(default)]
+    pub paired_at_unix: Option<u64>,
+    /// Unix timestamp (seconds) when the client last launched or resumed a session.
+    #[serde(default)]
+    pub last_connected_at_unix: Option<u64>,
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Persistent store of authorized Moonlight clients (backed by JSON file).
@@ -80,10 +93,21 @@ impl PairedClientStore {
         self.clients_by_fingerprint.values().cloned().collect()
     }
 
-    pub fn add_client(&mut self, client: PairedClient) -> Result<(), ProtocolError> {
+    pub fn add_client(&mut self, mut client: PairedClient) -> Result<(), ProtocolError> {
+        if client.paired_at_unix.is_none() {
+            client.paired_at_unix = Some(now_unix_secs());
+        }
         self.clients_by_fingerprint
             .insert(client.cert_fingerprint.clone(), client);
         self.save()
+    }
+
+    pub fn touch_last_connected(&mut self, fingerprint: &str) -> Result<(), ProtocolError> {
+        if let Some(client) = self.clients_by_fingerprint.get_mut(fingerprint) {
+            client.last_connected_at_unix = Some(now_unix_secs());
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn remove_by_unique_id(&mut self, unique_id: &str) -> Result<bool, ProtocolError> {
@@ -159,6 +183,16 @@ pub enum PairStepResult {
     Completed(PairedClient),
 }
 
+/// Non-sensitive summary of an in-progress cryptographic pairing handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingPairingSummary {
+    pub unique_id: String,
+    pub device_name: String,
+    pub phase: u8,
+    pub elapsed_secs: u64,
+    pub remaining_secs: u64,
+}
+
 /// Manages active pairing sessions with automatic expiry.
 pub struct PairingEngine {
     identity: ServerIdentity,
@@ -179,6 +213,32 @@ impl PairingEngine {
         let now = Instant::now();
         self.pending
             .retain(|_, p| now.duration_since(p.created_at) < self.timeout);
+    }
+
+    pub fn list_pending(&mut self) -> Vec<PendingPairingSummary> {
+        self.cleanup_expired();
+        let now = Instant::now();
+        self.pending
+            .values()
+            .map(|p| {
+                let elapsed = now.duration_since(p.created_at);
+                let remaining = self.timeout.saturating_sub(elapsed);
+                let phase = if p.client_hash.is_some() {
+                    3
+                } else if p.server_challenge.is_some() {
+                    2
+                } else {
+                    1
+                };
+                PendingPairingSummary {
+                    unique_id: p.unique_id.clone(),
+                    device_name: p.device_name.clone(),
+                    phase,
+                    elapsed_secs: elapsed.as_secs(),
+                    remaining_secs: remaining.as_secs(),
+                }
+            })
+            .collect()
     }
 
     /// Phase 1: `phrase=getservercert&salt=<hex>&clientcert=<hex>` once the user supplies `pin`.
@@ -367,6 +427,8 @@ impl PairingEngine {
             name: state.device_name,
             cert_fingerprint: cert_fingerprint_hex(&state.client_cert_der),
             cert_pem: state.client_cert_pem,
+            paired_at_unix: Some(now_unix_secs()),
+            last_connected_at_unix: None,
         };
         Ok(PairStepResult::Completed(client))
     }

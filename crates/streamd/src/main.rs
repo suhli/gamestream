@@ -91,6 +91,14 @@ struct Cli {
     #[arg(long)]
     mgmt_port: Option<u16>,
 
+    /// Enable the embedded Web Management Console.
+    #[arg(long)]
+    web_console: bool,
+
+    /// Override Web Management Console listening port (default: 8080; implies --web-console).
+    #[arg(long)]
+    web_port: Option<u16>,
+
     /// Directory for certificates, server UUID, and paired clients JSON.
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -206,6 +214,13 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     if let Some(p) = cli.mgmt_port {
         cfg.management_port = Some(p);
     }
+    if cli.web_console {
+        cfg.web_console.enabled = true;
+    }
+    if let Some(p) = cli.web_port {
+        cfg.web_console.enabled = true;
+        cfg.web_console.port = p;
+    }
     if let Some(d) = cli.data_dir {
         cfg.data_dir = d;
     }
@@ -267,6 +282,13 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
         cfg.observability.stats_log_interval_secs = secs;
     }
 
+    #[cfg(feature = "web-console")]
+    let log_buffer = {
+        let buf = web_console::logs::LogBuffer::new(cfg.web_console.log_buffer_capacity);
+        init_logging_with_buffer(&cfg.observability.log_level, buf.clone());
+        buf
+    };
+    #[cfg(not(feature = "web-console"))]
     init_logging(&cfg.observability.log_level);
 
     info!(
@@ -336,8 +358,33 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     #[cfg(unix)]
     let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
+    let config_path_opt = cli.config.clone();
+    let web_enabled = cfg.web_console.enabled;
     let factory = Arc::new(StreamBackendFactory::new(input_sink));
     let handle = start_server(cfg, factory).await.map_err(|e| anyhow!(e))?;
+
+    #[cfg(feature = "web-console")]
+    let web_handle = if web_enabled {
+        let opts = web_console::WebConsoleOptions {
+            config_path: config_path_opt,
+            log_buffer: Some(log_buffer),
+            ..Default::default()
+        };
+        Some(
+            web_console::start_web_console(handle.state.clone(), opts)
+                .await
+                .map_err(|e| anyhow!("web console startup failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(feature = "web-console"))]
+    {
+        let _ = config_path_opt;
+        if web_enabled {
+            warn!("web_console.enabled = true in config, but streamd was built without the `web-console` feature");
+        }
+    }
 
     info!(
         "Interactive commands on stdin: `pin <4-digits>`, `status`, `clients`, `unpair <uid>`, `cancel`, `idr`, `bitrate <kbps>`, `metrics`, `quit`"
@@ -463,6 +510,10 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
     #[cfg(not(unix))]
     wait_for_shutdown_signal(&mut quit_rx).await;
 
+    #[cfg(feature = "web-console")]
+    if let Some(wh) = web_handle {
+        wh.shutdown().await;
+    }
     handle.shutdown().await;
     info!("streamd stopped cleanly");
     Ok(())
@@ -546,11 +597,29 @@ async fn wait_for_ctrl_c_or_quit(quit_rx: &mut tokio::sync::oneshot::Receiver<()
     }
 }
 
+#[cfg(not(feature = "web-console"))]
 fn init_logging(level: &str) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .compact()
+        .init();
+}
+
+#[cfg(feature = "web-console")]
+fn init_logging_with_buffer(level: &str, buffer: Arc<web_console::logs::LogBuffer>) {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .compact();
+    let collector = web_console::LogCollectorLayer::new(buffer);
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
+        .with(collector)
         .init();
 }

@@ -8,6 +8,7 @@ members = [
     "crates/backend-test",
     "crates/backend-rv1106",
     "crates/backend-usb-gadget",
+    "crates/web-console",
     "crates/streamd",
 ]
 
@@ -27,6 +28,7 @@ gamestream-server = { path = "crates/gamestream-server", default-features = fals
 backend-test = { path = "crates/backend-test" }
 backend-rv1106 = { path = "crates/backend-rv1106" }
 backend-usb-gadget = { path = "crates/backend-usb-gadget" }
+web-console = { path = "crates/web-console" }
 
 # Async runtime & networking
 tokio = { version = "1.44", features = ["rt-multi-thread", "rt", "net", "time", "sync", "macros", "io-util", "io-std", "signal"] }

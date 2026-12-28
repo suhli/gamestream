@@ -27,10 +27,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+
+      - name: Typecheck & build Web Management Console
+        run: bash scripts/build-web.sh
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -46,7 +54,8 @@ jobs:
           cargo build --release -p streamd
           cargo check --locked -p gamestream-server --no-default-features --all-targets
           cargo check -p streamd --no-default-features --features "backend-test"
-          cargo check -p streamd --features "backend-test,backend-rv1106,backend-usb-gadget"
+          cargo check -p streamd --no-default-features --features "backend-test,backend-rv1106,backend-usb-gadget"
+          cargo check -p streamd --features "backend-test,backend-rv1106,backend-usb-gadget,web-console"
           ./target/release/streamd --print-default-config > /dev/null
 
       - name: Run native C IPC/socket/metrics unit tests
@@ -94,6 +103,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: armv7-unknown-linux-musleabihf

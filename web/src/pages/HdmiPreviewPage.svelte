@@ -1,0 +1,542 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import { api, ApiError } from '../lib/api/client';
+  import type { HdmiStatusSnapshot } from '../lib/api/types';
+  import { appStore, formatTimestamp } from '../lib/stores/app.svelte';
+  import Card from '../lib/components/ui/Card.svelte';
+  import Badge from '../lib/components/ui/Badge.svelte';
+  import Button from '../lib/components/ui/Button.svelte';
+  import {
+    Play,
+    Square,
+    Pause,
+    Maximize2,
+    Volume2,
+    VolumeX,
+    RotateCw,
+    AlertTriangle,
+  } from 'lucide-svelte';
+
+  const PKT_VIDEO_INIT = 0x01;
+  const PKT_VIDEO_SEG = 0x02;
+  const PKT_AUDIO_INIT = 0x03;
+  const PKT_AUDIO_SEG = 0x04;
+
+  let hdmi = $state<HdmiStatusSnapshot | null>(null);
+  let active = $state(false);
+  let paused = $state(false);
+  let audioEnabled = $state(false);
+  let playerState = $state<'idle' | 'connecting' | 'playing' | 'error' | 'unsupported'>('idle');
+  let errorText = $state<string | null>(null);
+  let noticeText = $state<string | null>(null);
+
+  // Real measurable preview telemetry
+  let previewMime = $state<string | null>(null);
+  let previewFps = $state(0);
+  let previewBitrateKbps = $state(0);
+  let stageCapEncMs = $state(0);
+  let bufferDelayMs = $state(0);
+  let localDropped = $state(0);
+
+  let videoEl = $state<HTMLVideoElement | null>(null);
+  let audioEl = $state<HTMLAudioElement | null>(null);
+  let playerContainer = $state<HTMLDivElement | null>(null);
+
+  let ws: WebSocket | null = null;
+  let videoMs: MediaSource | null = null;
+  let videoSb: SourceBuffer | null = null;
+  let videoQueue: Uint8Array[] = [];
+  let audioMs: MediaSource | null = null;
+  let audioSb: SourceBuffer | null = null;
+  let audioQueue: Uint8Array[] = [];
+  let videoObjUrl: string | null = null;
+  let audioObjUrl: string | null = null;
+  let statsTimer: number | null = null;
+  let reconnectTimer: number | null = null;
+  let frameCountWindow = 0;
+  let byteCountWindow = 0;
+  let reconnectAttempts = 0;
+
+  const liveHdmi = $derived(appStore.liveState?.hdmi ?? hdmi);
+
+  async function refreshStatus() {
+    try {
+      hdmi = await api.hdmiStatus();
+    } catch (e) {
+      appStore.toast(e instanceof ApiError ? e.message : String(e), 'error');
+    }
+  }
+
+  function getMediaSourceCtor(): typeof MediaSource | null {
+    const w = window as unknown as {
+      ManagedMediaSource?: typeof MediaSource;
+      MediaSource?: typeof MediaSource;
+    };
+    return w.MediaSource ?? w.ManagedMediaSource ?? null;
+  }
+
+  function cleanupMedia() {
+    if (statsTimer !== null) {
+      window.clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
+      ws.close();
+      ws = null;
+    }
+    videoQueue = [];
+    audioQueue = [];
+    videoSb = null;
+    audioSb = null;
+    videoMs = null;
+    audioMs = null;
+    if (videoEl) {
+      videoEl.pause();
+      videoEl.removeAttribute('src');
+      videoEl.load();
+    }
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+    }
+    if (videoObjUrl) {
+      URL.revokeObjectURL(videoObjUrl);
+      videoObjUrl = null;
+    }
+    if (audioObjUrl) {
+      URL.revokeObjectURL(audioObjUrl);
+      audioObjUrl = null;
+    }
+  }
+
+  function stopPreview() {
+    active = false;
+    paused = false;
+    playerState = 'idle';
+    errorText = null;
+    noticeText = null;
+    cleanupMedia();
+    void refreshStatus();
+  }
+
+  function startPreview() {
+    cleanupMedia();
+    active = true;
+    paused = false;
+    playerState = 'connecting';
+    errorText = null;
+    noticeText = null;
+    reconnectAttempts = 0;
+    connectWs();
+
+    statsTimer = window.setInterval(() => {
+      previewFps = frameCountWindow;
+      previewBitrateKbps = (byteCountWindow * 8) / 1000;
+      frameCountWindow = 0;
+      byteCountWindow = 0;
+
+      if (videoEl && videoEl.buffered.length > 0 && !paused) {
+        const end = videoEl.buffered.end(videoEl.buffered.length - 1);
+        const lag = Math.max(0, end - videoEl.currentTime);
+        bufferDelayMs = Math.round(lag * 1000);
+        // Low-latency live-edge chase
+        if (lag > 0.35) {
+          videoEl.currentTime = Math.max(0, end - 0.06);
+        }
+      }
+    }, 1000);
+  }
+
+  function connectWs() {
+    if (!active) return;
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/api/v1/hdmi/preview/ws?audio=${audioEnabled ? '1' : '0'}`;
+    const socket = new WebSocket(url);
+    socket.binaryType = 'arraybuffer';
+    ws = socket;
+
+    socket.onopen = () => {
+      reconnectAttempts = 0;
+      playerState = 'playing';
+      errorText = null;
+    };
+
+    socket.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const msg = JSON.parse(ev.data) as { type?: string; message?: string; hdmi?: HdmiStatusSnapshot };
+          if (msg.hdmi) hdmi = msg.hdmi;
+          if (msg.type === 'notice' && msg.message) noticeText = msg.message;
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      handleBinaryPacket(new Uint8Array(ev.data));
+    };
+
+    socket.onerror = () => {
+      errorText = 'WebSocket preview connection error';
+    };
+
+    socket.onclose = () => {
+      if (!active) return;
+      if (reconnectAttempts < 5) {
+        reconnectAttempts++;
+        playerState = 'connecting';
+        reconnectTimer = window.setTimeout(connectWs, 1500 * reconnectAttempts);
+      } else {
+        playerState = 'error';
+        errorText = 'Preview stream disconnected after retry limit';
+      }
+    };
+  }
+
+  function handleBinaryPacket(bytes: Uint8Array) {
+    if (bytes.length < 2) return;
+    const kind = bytes[0];
+    if (kind === PKT_VIDEO_INIT) {
+      const mimeLen = (bytes[1] << 8) | bytes[2];
+      const mime = new TextDecoder().decode(bytes.subarray(3, 3 + mimeLen));
+      const initData = bytes.slice(3 + mimeLen);
+      previewMime = mime;
+      setupVideoMse(mime, initData);
+    } else if (kind === PKT_VIDEO_SEG) {
+      if (bytes.length < 26) return;
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const captureUs = view.getUint32(18, false);
+      const encodeUs = view.getUint32(22, false);
+      stageCapEncMs = (captureUs + encodeUs) / 1000;
+      const seg = bytes.slice(26);
+      frameCountWindow++;
+      byteCountWindow += seg.length;
+      if (!paused) {
+        enqueueVideoSegment(seg);
+      }
+    } else if (kind === PKT_AUDIO_INIT) {
+      const mimeLen = (bytes[1] << 8) | bytes[2];
+      const mime = new TextDecoder().decode(bytes.subarray(3, 3 + mimeLen));
+      const initData = bytes.slice(3 + mimeLen);
+      setupAudioMse(mime, initData);
+    } else if (kind === PKT_AUDIO_SEG) {
+      if (!paused && audioEnabled) {
+        enqueueAudioSegment(bytes.slice(1));
+      }
+    }
+  }
+
+  function setupVideoMse(mime: string, initData: Uint8Array) {
+    const MS = getMediaSourceCtor();
+    if (!MS || !MS.isTypeSupported(mime)) {
+      playerState = 'unsupported';
+      errorText = mime.includes('hvc1')
+        ? appStore.t.hdmi.hevcUnsupported
+        : `Browser MSE does not support ${mime}`;
+      return;
+    }
+    if (!videoEl) return;
+    if (videoObjUrl) URL.revokeObjectURL(videoObjUrl);
+    videoQueue = [initData];
+    videoSb = null;
+    videoMs = new MS();
+    videoObjUrl = URL.createObjectURL(videoMs);
+    videoEl.src = videoObjUrl;
+
+    videoMs.addEventListener(
+      'sourceopen',
+      () => {
+        if (!videoMs || videoMs.readyState !== 'open') return;
+        try {
+          videoSb = videoMs.addSourceBuffer(mime);
+          videoSb.mode = 'segments';
+          videoSb.addEventListener('updateend', flushVideoQueue);
+          flushVideoQueue();
+          void videoEl?.play().catch(() => {});
+        } catch (err) {
+          playerState = 'error';
+          errorText = String(err);
+        }
+      },
+      { once: true }
+    );
+  }
+
+  function enqueueVideoSegment(seg: Uint8Array) {
+    if (videoQueue.length >= 6) {
+      // Bound browser memory and stay close to live edge
+      videoQueue.shift();
+      localDropped++;
+    }
+    videoQueue.push(seg);
+    flushVideoQueue();
+  }
+
+  function flushVideoQueue() {
+    if (!videoSb || videoSb.updating || videoQueue.length === 0) return;
+    try {
+      // Trim old buffered range > 4s behind current time
+      if (videoEl && videoSb.buffered.length > 0) {
+        const start = videoSb.buffered.start(0);
+        const end = videoSb.buffered.end(videoSb.buffered.length - 1);
+        if (end - start > 6 && videoEl.currentTime - start > 3) {
+          videoSb.remove(start, videoEl.currentTime - 1.5);
+          return;
+        }
+      }
+      const next = videoQueue.shift()!;
+      videoSb.appendBuffer(next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength) as ArrayBuffer);
+    } catch {
+      videoQueue = [];
+    }
+  }
+
+  function setupAudioMse(mime: string, initData: Uint8Array) {
+    const MS = getMediaSourceCtor();
+    if (!MS || !MS.isTypeSupported(mime) || !audioEl) return;
+    if (audioObjUrl) URL.revokeObjectURL(audioObjUrl);
+    audioQueue = [initData];
+    audioSb = null;
+    audioMs = new MS();
+    audioObjUrl = URL.createObjectURL(audioMs);
+    audioEl.src = audioObjUrl;
+    audioMs.addEventListener(
+      'sourceopen',
+      () => {
+        if (!audioMs || audioMs.readyState !== 'open') return;
+        try {
+          audioSb = audioMs.addSourceBuffer(mime);
+          audioSb.addEventListener('updateend', flushAudioQueue);
+          flushAudioQueue();
+          void audioEl?.play().catch(() => {});
+        } catch {
+          // Audio optional — never break video
+        }
+      },
+      { once: true }
+    );
+  }
+
+  function enqueueAudioSegment(seg: Uint8Array) {
+    if (audioQueue.length >= 8) audioQueue.shift();
+    audioQueue.push(seg);
+    flushAudioQueue();
+  }
+
+  function flushAudioQueue() {
+    if (!audioSb || audioSb.updating || audioQueue.length === 0) return;
+    try {
+      const next = audioQueue.shift()!;
+      audioSb.appendBuffer(next.buffer.slice(next.byteOffset, next.byteOffset + next.byteLength) as ArrayBuffer);
+    } catch {
+      audioQueue = [];
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (videoEl) {
+      if (paused) videoEl.pause();
+      else void videoEl.play().catch(() => {});
+    }
+  }
+
+  function toggleAudio() {
+    audioEnabled = !audioEnabled;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ audio: audioEnabled }));
+    }
+    if (audioEl) {
+      audioEl.muted = !audioEnabled;
+      if (audioEnabled) void audioEl.play().catch(() => {});
+    }
+  }
+
+  function toggleFullscreen() {
+    if (!playerContainer) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void playerContainer.requestFullscreen();
+    }
+  }
+
+  async function reinitCapture() {
+    try {
+      const res = await api.hdmiReinit();
+      appStore.toast(res.message, 'info');
+      await refreshStatus();
+    } catch (e) {
+      appStore.toast(e instanceof ApiError ? e.message : String(e), 'error');
+    }
+  }
+
+  onMount(() => {
+    void refreshStatus();
+  });
+
+  // Guaranteed resource cleanup when leaving HDMI Preview page!
+  onDestroy(() => {
+    cleanupMedia();
+  });
+</script>
+
+<div class="space-y-5">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-bold tracking-tight">{appStore.t.hdmi.title}</h1>
+      <p class="mt-0.5 text-xs text-[var(--fg-muted)]">{appStore.t.hdmi.subtitle}</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <Button variant="outline" size="sm" onclick={reinitCapture}>
+        <RotateCw class="h-3.5 w-3.5" />
+        {appStore.t.hdmi.reinitCapture}
+      </Button>
+      {#if !active}
+        <Button variant="primary" size="sm" onclick={startPreview}>
+          <Play class="h-3.5 w-3.5" />
+          {appStore.t.hdmi.startPreview}
+        </Button>
+      {:else}
+        <Button variant="danger" size="sm" onclick={stopPreview}>
+          <Square class="h-3.5 w-3.5" />
+          {appStore.t.hdmi.stopPreview}
+        </Button>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Signal Status Strip -->
+  <Card>
+    <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+      <div>
+        <div class="text-[var(--fg-muted)]">HDMI Signal</div>
+        <div class="mt-1">
+          <Badge
+            tone={liveHdmi?.signal_state === 'active'
+              ? 'success'
+              : liveHdmi?.signal_state === 'capture_error'
+                ? 'danger'
+                : 'neutral'}
+            dot
+          >
+            {liveHdmi?.signal_state ?? 'unknown'}
+          </Badge>
+        </div>
+      </div>
+      <div>
+        <div class="text-[var(--fg-muted)]">Input Mode</div>
+        <div class="mt-1 font-mono font-semibold">
+          {liveHdmi?.width && liveHdmi?.height
+            ? `${liveHdmi.width}x${liveHdmi.height} @ ${liveHdmi.fps ?? '—'}Hz`
+            : '—'}
+        </div>
+      </div>
+      <div>
+        <div class="text-[var(--fg-muted)]">Capture / Source Mode</div>
+        <div class="mt-1 font-mono">{liveHdmi?.capture_state ?? 'idle'} · {liveHdmi?.source_mode ?? 'idle'}</div>
+      </div>
+      <div>
+        <div class="text-[var(--fg-muted)]">Audio Signal</div>
+        <div class="mt-1 font-mono">{liveHdmi?.audio_signal ?? 'unknown'}</div>
+      </div>
+      <div>
+        <div class="text-[var(--fg-muted)]">Last State Change</div>
+        <div class="mt-1 font-mono text-[11px]">{formatTimestamp(liveHdmi?.last_change_unix)}</div>
+      </div>
+    </div>
+    {#if liveHdmi?.signal_state === 'no_signal'}
+      <p class="mt-3 text-[11px] text-[var(--fg-muted)]">{appStore.t.hdmi.noSignalNote}</p>
+    {/if}
+    {#if liveHdmi?.source_mode === 'shared_gamestream'}
+      <div class="mt-3 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
+        {appStore.t.hdmi.sharedNotice}
+      </div>
+    {/if}
+  </Card>
+
+  <!-- Video Stage -->
+  <div
+    bind:this={playerContainer}
+    class="overflow-hidden rounded-xl border border-[var(--border)] bg-black shadow-sm"
+  >
+    <div class="relative aspect-video w-full bg-slate-950">
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video
+        bind:this={videoEl}
+        muted
+        playsinline
+        autoplay
+        class="h-full w-full object-contain {active && playerState === 'playing' ? '' : 'opacity-20'}"
+      ></video>
+      <audio bind:this={audioEl} class="hidden"></audio>
+
+      {#if !active}
+        <div class="absolute inset-0 flex flex-col items-center justify-center p-6 text-center text-slate-200">
+          <Button variant="primary" onclick={startPreview}>
+            <Play class="h-4 w-4" />
+            {appStore.t.hdmi.startPreview}
+          </Button>
+          <p class="mt-3 max-w-md text-xs text-slate-400">{appStore.t.hdmi.idleHint}</p>
+        </div>
+      {:else if playerState === 'unsupported' || playerState === 'error'}
+        <div class="absolute inset-0 flex flex-col items-center justify-center bg-black/75 p-6 text-center text-slate-100">
+          <AlertTriangle class="h-8 w-8 text-amber-400" />
+          <p class="mt-3 max-w-lg text-sm leading-relaxed">{errorText}</p>
+          <div class="mt-4 flex gap-2">
+            <Button variant="primary" size="sm" onclick={startPreview}>{appStore.t.common.retry}</Button>
+            <Button variant="outline" size="sm" onclick={stopPreview}>{appStore.t.hdmi.stopPreview}</Button>
+          </div>
+        </div>
+      {/if}
+
+      {#if noticeText}
+        <div class="absolute top-3 left-3 rounded-md bg-black/70 px-2.5 py-1 text-xs text-sky-300">
+          {noticeText}
+        </div>
+      {/if}
+    </div>
+
+    <!-- Player control bar + live stats -->
+    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+      <div class="flex items-center gap-2">
+        {#if active}
+          <Button variant="ghost" size="sm" onclick={togglePause}>
+            {#if paused}
+              <Play class="h-3.5 w-3.5" /> {appStore.t.hdmi.resume}
+            {:else}
+              <Pause class="h-3.5 w-3.5" /> {appStore.t.hdmi.pause}
+            {/if}
+          </Button>
+          <Button variant="ghost" size="sm" onclick={toggleAudio}>
+            {#if audioEnabled}
+              <Volume2 class="h-3.5 w-3.5 text-emerald-400" /> {appStore.t.hdmi.audioOn}
+            {:else}
+              <VolumeX class="h-3.5 w-3.5" /> {appStore.t.hdmi.audioMuted}
+            {/if}
+          </Button>
+          <Button variant="ghost" size="sm" onclick={toggleFullscreen}>
+            <Maximize2 class="h-3.5 w-3.5" /> {appStore.t.hdmi.fullscreen}
+          </Button>
+        {/if}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300">
+        <span>Codec: {previewMime ?? liveHdmi?.active_codec?.toUpperCase() ?? '—'}</span>
+        <span>FPS: {previewFps}</span>
+        <span>Bitrate: {previewBitrateKbps.toFixed(0)} kbps</span>
+        <span>Host Stage: {stageCapEncMs.toFixed(1)} ms</span>
+        <span>Buffer Lag: {bufferDelayMs} ms</span>
+        <span>Dropped: {localDropped + (liveHdmi?.preview_dropped_frames ?? 0)}</span>
+      </div>
+    </div>
+  </div>
+</div>

@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -17,17 +17,119 @@ use gamestream_protocol::video_rtp::VideoPacketizer;
 use input_core::{InputEvent, InputSink};
 use media_core::audio::OPUS_SILENCE_FRAME_5MS_STEREO;
 use media_core::{
-    AnnexBParser, AudioConfig, AudioError, AudioPayload, AudioSource, BoundedFrameQueue,
-    OpusEncoder, PassthroughOrSilenceOpusEncoder, PushOutcome, VideoConfig, VideoEncoder,
-    VideoError, VideoPayload, VideoSource,
+    AnnexBParser, AudioConfig, AudioError, AudioPayload, AudioSource, BoundedFrameQueue, FrameType,
+    OpusEncoder, PassthroughOrSilenceOpusEncoder, PushOutcome, VideoCodec, VideoConfig,
+    VideoEncoder, VideoError, VideoPayload, VideoSource,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::{oneshot, watch, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::metrics::RuntimeMetrics;
 use crate::session::{ActiveSession, SessionManager};
+
+/// Already-encoded media packet tapped from an active GameStream pipeline for Web HDMI Preview.
+///
+/// Uses `Bytes` reference-counted slices so tapping incurs ZERO frame buffer copy.
+#[derive(Debug, Clone)]
+pub enum PreviewMediaPacket {
+    Video {
+        frame_seq: u64,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        is_keyframe: bool,
+        capture_pts_us: u64,
+        capture_duration_us: u32,
+        encode_duration_us: u32,
+        annex_b: Bytes,
+    },
+    Audio {
+        opus: Bytes,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u32,
+    },
+}
+
+/// Zero-overhead non-blocking tap attached to [`ServerState`] for optional Web HDMI Preview.
+///
+/// When no Web preview viewer is subscribed (`subscriber_count == 0`), hot paths execute a single
+/// `Ordering::Relaxed` atomic load and skip all work. When viewers are active, publishing uses
+/// `try_send` so a slow preview consumer can NEVER block or degrade GameStream RTP delivery.
+pub struct PreviewTap {
+    subscriber_count: AtomicUsize,
+    dropped_packets: AtomicU64,
+    tx: StdMutex<Option<mpsc::Sender<PreviewMediaPacket>>>,
+    preempt_cb: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Default for PreviewTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PreviewTap {
+    pub fn new() -> Self {
+        Self {
+            subscriber_count: AtomicUsize::new(0),
+            dropped_packets: AtomicU64::new(0),
+            tx: StdMutex::new(None),
+            preempt_cb: StdMutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn set_subscriber_count(&self, count: usize) {
+        self.subscriber_count.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_sender(&self, sender: Option<mpsc::Sender<PreviewMediaPacket>>) {
+        if let Ok(mut guard) = self.tx.lock() {
+            *guard = sender;
+        }
+    }
+
+    /// Register a callback invoked synchronously before a GameStream pipeline opens hardware,
+    /// allowing standalone Web preview capture to yield hardware immediately.
+    pub fn set_preempt_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.preempt_cb.lock() {
+            *guard = cb;
+        }
+    }
+
+    pub fn notify_gamestream_starting(&self) {
+        let cb = self.preempt_cb.lock().ok().and_then(|g| g.clone());
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
+    pub fn dropped_packets(&self) -> u64 {
+        self.dropped_packets.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn try_publish(&self, pkt: PreviewMediaPacket) {
+        if !self.has_subscribers() {
+            return;
+        }
+        if let Ok(guard) = self.tx.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                if tx.try_send(pkt).is_err() {
+                    self.dropped_packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
 
 /// Handle to a running streaming session's video/audio/control tasks.
 pub struct RunningPipeline {
@@ -363,6 +465,7 @@ pub fn activate_streaming_pipeline(
     session_timeout: Duration,
     audio_fec_enabled: bool,
     fault_profile: NetworkFaultProfile,
+    preview_tap: Arc<PreviewTap>,
 ) -> Result<RunningPipeline, String> {
     let negotiated = session.negotiated.clone().unwrap_or_default();
     let acfg = AudioConfig {
@@ -399,11 +502,14 @@ pub fn activate_streaming_pipeline(
             None
         };
         let codec = negotiated.codec;
+        let width = negotiated.width;
+        let height = negotiated.height;
         let fps = negotiated.fps.max(1);
         let packet_size = negotiated.packet_size;
         let fec_enabled = negotiated.fec_enabled;
         let fec_pct = negotiated.fec_percentage;
         let min_fec = negotiated.min_required_fec_packets as usize;
+        let v_tap = preview_tap.clone();
 
         tokio::spawn(async move {
             let mut parser = AnnexBParser::new(codec);
@@ -450,6 +556,21 @@ pub fn activate_streaming_pipeline(
                                 Some(au) => au,
                                 None => continue,
                             };
+
+                            if v_tap.has_subscribers() {
+                                v_tap.try_publish(PreviewMediaPacket::Video {
+                                    frame_seq: frame.frame_index as u64,
+                                    codec: au.codec,
+                                    width,
+                                    height,
+                                    fps,
+                                    is_keyframe: au.frame_type == FrameType::Idr,
+                                    capture_pts_us: frame.capture_pts_us,
+                                    capture_duration_us: frame.capture_duration_us,
+                                    encode_duration_us: frame.encode_duration_us,
+                                    annex_b: au.annex_b.clone(),
+                                });
+                            }
 
                             // 90kHz RTP timestamp anchored to hardware capture PTS when available
                             // (eliminates encode/queue jitter from client Host Frametime), synced
@@ -614,6 +735,7 @@ pub fn activate_streaming_pipeline(
             None
         };
         let frame_ms = negotiated.audio_packet_duration_ms.max(5);
+        let a_tap = preview_tap.clone();
 
         tokio::spawn(async move {
             let mut packetizer = AudioPacketizer::new(audio_enc, audio_fec_enabled);
@@ -645,6 +767,14 @@ pub fn activate_streaming_pipeline(
                                 (q.pop_front(), q.len() as u32)
                             };
                             let Some(opus) = pkt_opt else { break; };
+                            if a_tap.has_subscribers() {
+                                a_tap.try_publish(PreviewMediaPacket::Audio {
+                                    opus: opus.clone(),
+                                    sample_rate: 48_000,
+                                    channels: 2,
+                                    frame_duration_ms: frame_ms,
+                                });
+                            }
                             let Some(peer) = client_addr else { continue; };
                             let ts = match rtp_ts_48k {
                                 Some(prev) => prev.wrapping_add(samples_per_pkt),
@@ -700,6 +830,7 @@ pub fn activate_streaming_pipeline(
             None
         };
         let frame_ms = negotiated.audio_packet_duration_ms.max(5);
+        let a_tap = preview_tap.clone();
 
         tokio::spawn(async move {
             let mut packetizer = AudioPacketizer::new(audio_enc, audio_fec_enabled);
@@ -746,6 +877,15 @@ pub fn activate_streaming_pipeline(
                             },
                             None => OPUS_SILENCE_FRAME_5MS_STEREO.to_vec(),
                         };
+
+                        if a_tap.has_subscribers() {
+                            a_tap.try_publish(PreviewMediaPacket::Audio {
+                                opus: Bytes::copy_from_slice(&opus_bytes),
+                                sample_rate: 48_000,
+                                channels: 2,
+                                frame_duration_ms: frame_ms,
+                            });
+                        }
 
                         // 48kHz RTP timestamp derived from the SAME monotonic session clock as video
                         let rtp_ts_48k =

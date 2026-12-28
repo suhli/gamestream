@@ -3,7 +3,8 @@
 //! Enforces single-client streaming, tracks launch/resume/RTSP/active states,
 //! supports timeout detection, clean reconnects, and server-initiated termination.
 
-use std::time::{Duration, Instant};
+use std::net::IpAddr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gamestream_protocol::rtsp::NegotiatedStreamParams;
 use gamestream_protocol::HDMI_APP_ID;
@@ -25,6 +26,7 @@ pub struct ActiveSession {
     pub session_id: String,
     pub client_unique_id: String,
     pub client_fingerprint: String,
+    pub client_ip: Option<IpAddr>,
     pub app_id: u32,
     pub rikey: [u8; 16],
     pub rikeyid: i32,
@@ -36,8 +38,44 @@ pub struct ActiveSession {
     pub control_connect_data: u32,
     pub negotiated: Option<NegotiatedStreamParams>,
     pub phase: SessionPhase,
+    pub started_at_unix: u64,
     pub created_at: Instant,
     pub last_activity: Instant,
+}
+
+/// Non-sensitive negotiated stream parameters exposed to management/web APIs.
+#[derive(Debug, Clone, Serialize)]
+pub struct NegotiatedSessionSummary {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+    pub packet_size: usize,
+    pub fec_enabled: bool,
+    pub fec_percentage: u8,
+    pub encryption_flags: u32,
+    pub video_encrypted: bool,
+    pub audio_encrypted: bool,
+    pub control_encrypted: bool,
+    pub audio_packet_duration_ms: u32,
+}
+
+/// Non-sensitive detailed view of the active session (NEVER includes `rikey` or secrets).
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveSessionDetails {
+    pub session_id: String,
+    pub phase: SessionPhase,
+    pub app_id: u32,
+    pub client_unique_id: String,
+    pub client_fingerprint: String,
+    pub client_ip: Option<String>,
+    pub started_at_unix: u64,
+    pub elapsed_secs: u64,
+    pub requested_width: u32,
+    pub requested_height: u32,
+    pub requested_fps: u32,
+    pub negotiated: Option<NegotiatedSessionSummary>,
 }
 
 /// Summary exposed by status / management API.
@@ -82,6 +120,50 @@ impl SessionManager {
 
     pub fn active(&self) -> Option<&ActiveSession> {
         self.active.as_ref()
+    }
+
+    pub fn active_details(&self) -> Option<ActiveSessionDetails> {
+        use gamestream_protocol::encryption_flags;
+        self.active.as_ref().map(|s| {
+            let negotiated = s.negotiated.as_ref().map(|n| NegotiatedSessionSummary {
+                width: n.width,
+                height: n.height,
+                fps: n.fps,
+                codec: match n.codec {
+                    media_core::VideoCodec::H264 => "h264".to_string(),
+                    media_core::VideoCodec::H265 => "h265".to_string(),
+                },
+                bitrate_kbps: n.bitrate_kbps,
+                packet_size: n.packet_size,
+                fec_enabled: n.fec_enabled,
+                fec_percentage: n.fec_percentage,
+                encryption_flags: n.encryption_flags,
+                video_encrypted: (n.encryption_flags & encryption_flags::VIDEO) != 0,
+                audio_encrypted: (n.encryption_flags & encryption_flags::AUDIO) != 0,
+                control_encrypted: (n.encryption_flags & encryption_flags::CONTROL_V2) != 0,
+                audio_packet_duration_ms: n.audio_packet_duration_ms,
+            });
+            ActiveSessionDetails {
+                session_id: s.session_id.clone(),
+                phase: s.phase,
+                app_id: s.app_id,
+                client_unique_id: s.client_unique_id.clone(),
+                client_fingerprint: s.client_fingerprint.clone(),
+                client_ip: s.client_ip.map(|ip| ip.to_string()),
+                started_at_unix: s.started_at_unix,
+                elapsed_secs: s.created_at.elapsed().as_secs(),
+                requested_width: s.requested_width,
+                requested_height: s.requested_height,
+                requested_fps: s.requested_fps,
+                negotiated,
+            }
+        })
+    }
+
+    pub fn set_client_ip(&mut self, ip: IpAddr) {
+        if let Some(s) = self.active.as_mut() {
+            s.client_ip = Some(ip);
+        }
     }
 
     pub fn status(&self) -> SessionStatusSummary {
@@ -153,10 +235,15 @@ impl SessionManager {
         let control_connect_data = rng.next_u32();
 
         let now = Instant::now();
+        let started_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let session = ActiveSession {
             session_id: format!("{:08X}", rng.next_u32()),
             client_unique_id,
             client_fingerprint,
+            client_ip: None,
             app_id,
             rikey,
             rikeyid,
@@ -168,6 +255,7 @@ impl SessionManager {
             control_connect_data,
             negotiated: None,
             phase: SessionPhase::Launched,
+            started_at_unix,
             created_at: now,
             last_activity: now,
         };

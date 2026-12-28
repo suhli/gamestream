@@ -36,10 +36,14 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
-pub use config::{EffectivePorts, ServerConfig};
+pub use config::{EffectivePorts, ServerConfig, WebConsoleSettings};
 pub use metrics::{MetricsSnapshot, RuntimeMetrics};
-pub use nvhttp::PinBroker;
-pub use session::{ActiveSession, SessionManager, SessionPhase, SessionStatusSummary};
+pub use nvhttp::{PendingPinRequestInfo, PinBroker};
+pub use pipeline::{PreviewMediaPacket, PreviewTap};
+pub use session::{
+    ActiveSession, ActiveSessionDetails, NegotiatedSessionSummary, SessionManager, SessionPhase,
+    SessionStatusSummary,
+};
 pub use upnp::{UpnpOptions, UpnpStatusHandle, UpnpStatusSnapshot, WanIpKind};
 
 use crate::pipeline::{activate_streaming_pipeline, prepare_video_producer, RunningPipeline};
@@ -323,6 +327,7 @@ pub struct ServerState {
     pub metrics: Arc<RuntimeMetrics>,
     pub upnp_status: UpnpStatusHandle,
     pub backend_factory: Arc<dyn BackendFactory>,
+    pub preview_tap: Arc<PreviewTap>,
     video_sock: Arc<UdpSocket>,
     audio_sock: Arc<UdpSocket>,
     control_sock: Arc<UdpSocket>,
@@ -440,6 +445,8 @@ impl ServerState {
 
         self.signal_active_cancel();
         self.stop_active_pipeline_unlocked().await;
+        // Preempt any standalone Web HDMI preview so GameStream ALWAYS wins hardware ownership.
+        self.preview_tap.notify_gamestream_starting();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.active_cancel.lock() {
@@ -511,6 +518,7 @@ impl ServerState {
             Duration::from_secs(self.config.session_timeout_secs),
             self.config.audio.fec_enabled,
             self.config.test_faults,
+            self.preview_tap.clone(),
         )?;
         *self.running_pipeline.lock().await = Some(running);
         Ok(())
@@ -536,6 +544,11 @@ impl ServerState {
         } else {
             let _ = self.backend_factory.input_sink().reset_all();
         }
+    }
+
+    /// Returns true if a GameStream streaming pipeline is currently active.
+    pub async fn has_active_pipeline(&self) -> bool {
+        self.running_pipeline.lock().await.is_some()
     }
 
     /// Forward an IDR request to the active streaming pipeline, if any.
@@ -722,6 +735,7 @@ pub async fn start_server_with_upnp_options(
         metrics,
         upnp_status: upnp_status.clone(),
         backend_factory,
+        preview_tap: Arc::new(PreviewTap::new()),
         video_sock,
         audio_sock,
         control_sock,

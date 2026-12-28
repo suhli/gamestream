@@ -985,6 +985,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "web-console",
 ]
 
 [[package]]
@@ -1318,6 +1319,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "web-console"
+version = "0.1.0"
+dependencies = [
+ "backend-test",
+ "bytes",
+ "gamestream-protocol",
+ "gamestream-server",
+ "hex",
+ "httparse",
+ "media-core",
+ "rand",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2 0.5.10",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

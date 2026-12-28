@@ -107,6 +107,8 @@ async fn h265_fault_recovery_and_abnormal_client_timeout_resets_gamepad() {
             name: "fault".into(),
             cert_fingerprint: client_id.fingerprint_hex(),
             cert_pem: client_id.cert_pem.clone(),
+            paired_at_unix: None,
+            last_connected_at_unix: None,
         })
         .unwrap();
 

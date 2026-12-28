@@ -68,8 +68,47 @@ pub struct ServerConfig {
     pub input: InputSettings,
     /// Observability configuration (high-frequency logging disabled by default).
     pub observability: ObservabilitySettings,
+    /// Embedded Web Management Console configuration (disabled by default; never mapped via UPnP).
+    pub web_console: WebConsoleSettings,
     /// Optional test-only fault injection (disabled by default).
     pub test_faults: NetworkFaultProfile,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConsoleSettings {
+    /// Enable the embedded Web Management Console HTTP/HTTPS server.
+    pub enabled: bool,
+    /// Bind address for the Web Management Console (default `0.0.0.0`, restricted by `allowed_cidrs`).
+    pub bind_addr: IpAddr,
+    /// TCP port for the Web Management Console (separate from GameStream ports; never UPnP-mapped).
+    pub port: u16,
+    /// Allowed client IP CIDR ranges (default: loopback + RFC1918 LAN + Tailscale CGNAT/ULA).
+    pub allowed_cidrs: Vec<String>,
+    /// Optional local network interface allowlist (empty = allow any interface matching `allowed_cidrs`).
+    pub allowed_interfaces: Vec<String>,
+    /// Serve the Web Management Console over HTTPS (reusing server TLS certificate in `data_dir`).
+    pub tls_enabled: bool,
+    /// Web admin session TTL in seconds (default 24h).
+    pub session_ttl_secs: u64,
+    /// Metrics sampling interval in milliseconds when active (default 1000 ms / 1 Hz).
+    pub metrics_interval_ms: u64,
+    /// Bounded in-memory ring buffer size for metrics history (default 3600 = 1 hour @ 1 Hz).
+    pub metrics_history_capacity: usize,
+    /// Bounded in-memory ring buffer size for structured logs (default 2000 entries).
+    pub log_buffer_capacity: usize,
+    /// Maximum concurrent browser HDMI preview viewers (default 2).
+    pub preview_max_clients: usize,
+    /// Maximum queued frames per preview viewer before dropping stale frames (default 3).
+    pub preview_max_queue_frames: usize,
+    /// Path to ESP32 BLE waker configuration file (`waker.conf`).
+    pub waker_conf_path: PathBuf,
+    /// Path to `tailscaled` Unix socket.
+    pub tailscale_socket: String,
+    /// Path to `tailscaled` persistent state file.
+    pub tailscale_state: PathBuf,
+    /// Directory containing deployment helper scripts (`start.sh`, `stop.sh`, `wake`, `usb-gamepad.sh`).
+    pub scripts_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,7 +187,40 @@ impl Default for ServerConfig {
             audio: AudioSettings::default(),
             input: InputSettings::default(),
             observability: ObservabilitySettings::default(),
+            web_console: WebConsoleSettings::default(),
             test_faults: NetworkFaultProfile::default(),
+        }
+    }
+}
+
+impl Default for WebConsoleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 8080,
+            allowed_cidrs: vec![
+                "127.0.0.0/8".to_string(),
+                "10.0.0.0/8".to_string(),
+                "172.16.0.0/12".to_string(),
+                "192.168.0.0/16".to_string(),
+                "100.64.0.0/10".to_string(),
+                "::1/128".to_string(),
+                "fc00::/7".to_string(),
+                "fe80::/10".to_string(),
+            ],
+            allowed_interfaces: Vec::new(),
+            tls_enabled: false,
+            session_ttl_secs: 86_400,
+            metrics_interval_ms: 1_000,
+            metrics_history_capacity: 3_600,
+            log_buffer_capacity: 2_000,
+            preview_max_clients: 2,
+            preview_max_queue_frames: 3,
+            waker_conf_path: PathBuf::from("/userdata/gamestream/data/waker.conf"),
+            tailscale_socket: "/run/tailscale/tailscaled.sock".to_string(),
+            tailscale_state: PathBuf::from("/userdata/tailscale/tailscaled.state"),
+            scripts_dir: PathBuf::from("."),
         }
     }
 }
@@ -257,6 +329,14 @@ impl ServerConfig {
                 || self.bind_addr == self.management_bind_addr;
             if addrs_overlap {
                 tcp_ports.push(("management", mgmt));
+            }
+        }
+        if self.web_console.enabled {
+            let addrs_overlap = self.bind_addr.is_unspecified()
+                || self.web_console.bind_addr.is_unspecified()
+                || self.bind_addr == self.web_console.bind_addr;
+            if addrs_overlap {
+                tcp_ports.push(("web_console", self.web_console.port));
             }
         }
         check_protocol_conflicts("TCP", &tcp_ports)?;

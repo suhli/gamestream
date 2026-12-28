@@ -9,3 +9,6 @@ data/
 *.key
 paired_clients.json
 firmware/esp32-ns2-waker/wifi_secrets.h
+web/node_modules
+web/dist
+web_auth.json
