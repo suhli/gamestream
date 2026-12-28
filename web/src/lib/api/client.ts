@@ -40,7 +40,7 @@ export function setUnauthorizedHandler(fn: () => void): void {
 
 async function request<T>(
   path: string,
-  options: { method?: string; body?: unknown; skipAuthRedirect?: boolean } = {}
+  options: { method?: string; body?: unknown; skipAuthRedirect?: boolean; keepalive?: boolean } = {}
 ): Promise<T> {
   const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
@@ -57,6 +57,7 @@ async function request<T>(
     method,
     headers,
     credentials: 'same-origin',
+    keepalive: options.keepalive,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
@@ -169,6 +170,22 @@ export const api = {
       method: 'POST',
       body: { button, duration_ms },
     }),
+  hdmiWebRtcOffer: (sdp: string, audio = false) =>
+    request<{
+      session_id: string;
+      sdp: string;
+      type: 'answer';
+      codec: string;
+      candidates: string[];
+    }>('/api/v1/hdmi/preview/webrtc/offer', {
+      method: 'POST',
+      body: { sdp, audio },
+    }),
+  hdmiWebRtcStop: (sessionId: string, keepalive = false) =>
+    request<{ ok: boolean; stopped: boolean }>(
+      `/api/v1/hdmi/preview/webrtc/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST', keepalive }
+    ),
 
   metricsCurrent: () => request<MetricsSample>('/api/v1/metrics/current'),
   metricsHistory: (range: '1m' | '5m' | '15m' | '1h') =>

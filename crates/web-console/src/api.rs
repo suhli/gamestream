@@ -21,7 +21,7 @@ use crate::input::{WebGamepadInput, WebInputController};
 use crate::logs::{matches_filter, redact_sensitive, tail_external_log_file, LogBuffer, LogFilter};
 use crate::metrics::MetricsCollector;
 use crate::network::{NetworkProvider, OverlayAction};
-use crate::preview::{PreviewHub, PreviewStreamFrame};
+use crate::preview::{PreviewHub, PreviewStreamFrame, WebRtcOfferError, WebRtcPreviewManager};
 use crate::system::{EditableConfigDto, ServiceEntry, SystemManager, SystemStatusResponse};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,6 +34,7 @@ pub struct ConsoleContext {
     pub metrics: Arc<MetricsCollector>,
     pub esp32: Arc<Esp32Manager>,
     pub preview: Arc<PreviewHub>,
+    pub webrtc: Arc<WebRtcPreviewManager>,
     pub input: Arc<WebInputController>,
     pub system: Arc<SystemManager>,
     pub network_provider: Arc<dyn NetworkProvider>,
@@ -90,7 +91,7 @@ pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'sta
     }
 
     let resp = if req.path.starts_with("/api/") {
-        dispatch_api(&req, &ctx).await
+        dispatch_api(&req, &ctx, shutdown).await
     } else {
         assets::serve_static(&req)
     };
@@ -133,7 +134,11 @@ fn require_csrf(
     Ok(())
 }
 
-async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
+async fn dispatch_api(
+    req: &HttpRequest,
+    ctx: &ConsoleContext,
+    shutdown: watch::Receiver<bool>,
+) -> HttpResponse {
     let method = req.method.as_str();
     let path = req.path.as_str();
 
@@ -286,6 +291,20 @@ async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
             Err(e) => HttpResponse::error_json(500, "hdmi_reinit_failed", e),
         },
         ("POST", "/api/v1/hdmi/input/tap") => handle_hdmi_input_tap(req, ctx).await,
+        ("POST", "/api/v1/hdmi/preview/webrtc/offer") => {
+            handle_hdmi_webrtc_offer(req, ctx, shutdown).await
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/hdmi/preview/webrtc/") => {
+            let sid = &p["/api/v1/hdmi/preview/webrtc/".len()..];
+            let stopped = ctx.webrtc.stop_session(sid).await;
+            HttpResponse::json_ok(&serde_json::json!({ "ok": true, "stopped": stopped }))
+        }
+        ("POST", p) if p.starts_with("/api/v1/hdmi/preview/webrtc/") && p.ends_with("/stop") => {
+            let rest = &p["/api/v1/hdmi/preview/webrtc/".len()..];
+            let sid = rest.trim_end_matches("/stop");
+            let stopped = ctx.webrtc.stop_session(sid).await;
+            HttpResponse::json_ok(&serde_json::json!({ "ok": true, "stopped": stopped }))
+        }
 
         // Performance Metrics
         ("GET", "/api/v1/metrics/current") => {
@@ -1472,6 +1491,42 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     ctx.preview.unsubscribe_async(viewer_id).await;
     info!(viewer_id, "HDMI preview WebSocket closed");
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct WebRtcOfferPayload {
+    sdp: String,
+    #[serde(default)]
+    audio: bool,
+}
+
+async fn handle_hdmi_webrtc_offer(
+    req: &HttpRequest,
+    ctx: &ConsoleContext,
+    shutdown: watch::Receiver<bool>,
+) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<WebRtcOfferPayload>(&req.body) else {
+        return HttpResponse::error_json(400, "invalid_json", "Expected {\"sdp\":\"...\"}");
+    };
+    match ctx
+        .webrtc
+        .accept_offer(&payload.sdp, payload.audio, shutdown)
+        .await
+    {
+        Ok(ans) => HttpResponse::json_ok(&ans),
+        Err(WebRtcOfferError::BadRequest(msg)) => {
+            HttpResponse::error_json(400, "webrtc_bad_offer", msg)
+        }
+        Err(WebRtcOfferError::CodecFallback(msg)) => {
+            HttpResponse::error_json(409, "webrtc_hevc_fallback", msg)
+        }
+        Err(WebRtcOfferError::Unavailable(msg)) => {
+            HttpResponse::error_json(503, "preview_unavailable", msg)
+        }
+        Err(WebRtcOfferError::Internal(msg)) => {
+            HttpResponse::error_json(500, "webrtc_internal_error", msg)
+        }
+    }
 }
 
 #[derive(Deserialize)]

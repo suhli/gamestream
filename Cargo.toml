@@ -35,6 +35,7 @@ tokio = { version = "1.44", features = ["rt-multi-thread", "rt", "net", "time", 
 bytes = "1.11"
 socket2 = { version = "0.5", features = ["all"] }
 httparse = "1.10"
+str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
 
 # TLS & Cryptography (no OpenSSL dependency; ARMv7 cross-compile friendly)
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -38,7 +38,7 @@ use crate::input::WebInputController;
 use crate::logs::LogBuffer;
 use crate::metrics::{HardwareSensorProvider, MetricsCollector};
 use crate::network::{NetworkProvider, TailscaleProvider};
-use crate::preview::PreviewHub;
+use crate::preview::{PreviewHub, WebRtcPreviewManager};
 use crate::system::SystemManager;
 
 pub use logs::{LogCollectorLayer, LogEntry};
@@ -129,6 +129,12 @@ pub async fn start_web_console(
                 cfg.tailscale_state.clone(),
             ))
         });
+    let webrtc = WebRtcPreviewManager::new(
+        server_state.clone(),
+        preview.clone(),
+        input.clone(),
+        network_provider.clone(),
+    );
 
     let started_at_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -142,6 +148,7 @@ pub async fn start_web_console(
         metrics: metrics.clone(),
         esp32,
         preview: preview.clone(),
+        webrtc,
         input,
         system,
         network_provider,

@@ -465,6 +465,77 @@ async fn web_console_end_to_end_auth_csrf_api_diagnostics_and_preview_ws() {
     assert_eq!(hdmi_st.preview_viewers, 0);
     assert_eq!(hdmi_st.source_mode, "idle");
 
+    // 8b. WebRTC ICE-lite SDP Offer -> Answer & explicit stop releases viewer cleanly
+    let offer_sdp = {
+        str0m::crypto::from_feature_flags().install_process_default();
+        let mut client = str0m::RtcConfig::new()
+            .clear_codecs()
+            .enable_h264(true)
+            .enable_opus(true, false)
+            .build(std::time::Instant::now());
+        client.add_local_candidate(
+            str0m::Candidate::host("127.0.0.1:42000".parse().unwrap(), "udp").unwrap(),
+        );
+        let mut change = client.sdp_api();
+        change.add_media(
+            str0m::media::MediaKind::Video,
+            str0m::media::Direction::RecvOnly,
+            None,
+            None,
+            None,
+        );
+        change.add_media(
+            str0m::media::MediaKind::Audio,
+            str0m::media::Direction::RecvOnly,
+            None,
+            None,
+            None,
+        );
+        let _ = change.add_channel("control".into());
+        let (offer, _) = change.apply().unwrap();
+        offer.to_sdp_string()
+    };
+    let offer_body = serde_json::to_vec(&serde_json::json!({
+        "sdp": offer_sdp,
+        "audio": false
+    }))
+    .unwrap();
+    let rtc_resp = send_http(
+        port,
+        "POST",
+        "/api/v1/hdmi/preview/webrtc/offer",
+        &[
+            ("Cookie", &cookie_hdr),
+            ("X-CSRF-Token", &csrf),
+            ("Content-Type", "application/json"),
+        ],
+        &offer_body,
+    )
+    .await;
+    assert_eq!(rtc_resp.status, 200);
+    let rtc_json: serde_json::Value = serde_json::from_str(&rtc_resp.body_str()).unwrap();
+    let rtc_sid = rtc_json["session_id"].as_str().unwrap().to_string();
+    let ans_sdp = rtc_json["sdp"].as_str().unwrap();
+    assert!(ans_sdp.contains("a=ice-lite"));
+    assert!(ans_sdp.contains("H264/90000"));
+
+    let hdmi_rtc = web.context.preview.status().await;
+    assert_eq!(hdmi_rtc.preview_viewers, 1);
+
+    let stop_resp = send_http(
+        port,
+        "POST",
+        &format!("/api/v1/hdmi/preview/webrtc/{rtc_sid}/stop"),
+        &[("Cookie", &cookie_hdr), ("X-CSRF-Token", &csrf)],
+        b"{}",
+    )
+    .await;
+    assert_eq!(stop_resp.status, 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hdmi_after_rtc = web.context.preview.status().await;
+    assert_eq!(hdmi_after_rtc.preview_viewers, 0);
+    assert_eq!(hdmi_after_rtc.source_mode, "idle");
+
     // 9. UPnP mappings must NEVER include web_console port
     let upnp_specs = gamestream_server::upnp::build_gamestream_mappings(&server.ports(), "test");
     assert!(upnp_specs.iter().all(|s| s.port != port));

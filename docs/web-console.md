@@ -13,7 +13,8 @@ Web 管理控制台采用 **纯客户端 SPA（Svelte 5 Runes + Vite + TypeScrip
    │  HTTP/HTTPS (独立管理端口，默认 :8080；绝不加入 UPnP 映射)
    │  ├─ REST JSON (/api/v1/*)
    │  ├─ SSE 状态流 (/api/v1/events/state) & 日志流 (/api/v1/events/logs)
-   │  └─ WebSocket HDMI 实时预览 (/api/v1/hdmi/preview/ws, fMP4/MSE)
+   │  ├─ WebRTC HDMI 实时预览 (/api/v1/hdmi/preview/webrtc/offer, ICE-lite H.264+Opus+DataChannel)
+   │  └─ WebSocket HDMI 回退预览 (/api/v1/hdmi/preview/ws, fMP4/MSE)
    ▼
 crates/web-console (可选 Cargo feature `web-console`)
    ├─ http.rs        HTTP/1.1 + 可选 TLS + SSE + RFC6455 WebSocket + CIDR 访问控制
@@ -23,7 +24,7 @@ crates/web-console (可选 Cargo feature `web-console`)
    ├─ metrics.rs     惰性 1Hz 采集器 + 3600 点有界内存环缓冲 + 降采样 + HardwareSensorProvider
    ├─ esp32.rs       原生复用 ESP32 BLE Waker 协议（UDP 47995 / HTTP / waker.conf / HDMI 唤醒验证）
    ├─ network.rs     可扩展 NetworkProvider 抽象（首期 Tailscale，预留 EasyTier / ZeroTier）
-   ├─ preview/       纯 Rust H.264/H.265/Opus fMP4 封装器 + 有界多订阅预览分发（优先保障 GameStream）
+   ├─ preview/       内置 Sans-IO `str0m` WebRTC (H.264+Opus+DataChannel) + 纯 Rust fMP4/MSE 回退封装与有界分发
    ├─ input.rs       HDMI 预览按键输入桥接（直连现有 InputSink/USB Gadget，活跃串流自动锁定防冲突）
    ├─ logs.rs        tracing_subscriber 有界内存日志层 + 敏感信息脱敏 + 诊断报告导出
    └─ system.rs      白名单服务控制状态机 + USB Gadget 状态 + 校验原子保存 TOML 配置
@@ -120,7 +121,9 @@ tls_enabled = false
 | `GET` | `/api/v1/hdmi/status` | Cookie | HDMI 输入信号与预览状态 |
 | `POST` | `/api/v1/hdmi/reinit` | Cookie + CSRF | 受控重初始化采集（活跃串流时仅发 IDR） |
 | `POST` | `/api/v1/hdmi/input/tap` | Cookie + CSRF | 预览空闲时发送单次 Switch USB HID 按键（`a`/`b`/`x`/`y`/十字键/`l`/`r`/`zl`/`zr`/`minus`/`plus`/`home`/`capture`/`unlock`）；预览 WebSocket 连接后支持实时长按与多键组合 |
-| `GET` | `/api/v1/hdmi/preview/ws` | Cookie（WS 升级） | 二进制 fMP4/MSE 实时预览流（`0x01` VideoInit, `0x02` VideoSeg, `0x03` AudioInit, `0x04` AudioSeg） |
+| `POST` | `/api/v1/hdmi/preview/webrtc/offer` | Cookie + CSRF | 协商轻量级 ICE-lite WebRTC 预览（H.264 + Opus + `control` DataChannel）；活跃 H.265 会话时返回 409 触发前端自动切换 MSE |
+| `POST` / `DELETE` | `/api/v1/hdmi/preview/webrtc/{id}/stop` | Cookie + CSRF | 主动终止指定 WebRTC 预览会话并立即释放硬件采集（支持页面关闭 `keepalive: true`） |
+| `GET` | `/api/v1/hdmi/preview/ws` | Cookie（WS 升级） | 二进制 fMP4/MSE 回退预览流（`0x01` VideoInit, `0x02` VideoSeg, `0x03` AudioInit, `0x04` AudioSeg） |
 | `GET` | `/api/v1/metrics/{current,history}` | Cookie | 当前指标与历史趋势（`range=1m|5m|15m|1h`） |
 | `GET` | `/api/v1/network/status` | Cookie | LAN、UPnP、管理边界与 Tailscale 节点状态 |
 | `POST` | `/api/v1/network/tailscale/action` | Cookie + CSRF（限流） | `start` / `stop` / `reconnect` / `login`（含远程断链保护） |
@@ -180,12 +183,12 @@ npm run dev
 
 ## 六、HDMI 实时预览技术选型、兼容性与排障
 
-### 浏览器播放协议对比评估
+### 浏览器播放协议双栈架构（WebRTC 优先 + MSE 自动无缝回退）
 
-| 方案 | 延迟 | 单核 RV1106 CPU/二进制开销 | 浏览器硬件解码与网络穿透 | 结论 |
-|---|---|---|---|---|
-| **WebRTC (DTLS-SRTP + ICE)** | ~60–120 ms | **高**（引入复杂 DTLS/ICE/SRTP 栈，增加 3~5MB 二进制体积，叠加 AES-GCM 加密争抢单核 CPU） | 跨浏览器 H.265 仍不统一，内网/Tailscale 需额外 UDP 端口与 ICE 协商 | 不采用 |
-| **纯 Rust fMP4 over WebSocket -> 浏览器 MSE** | **~100–250 ms**（单帧 `moof+mdat` + 活边追帧） | **极低**（零第三方依赖、零转码、每帧仅 ~140 字节封装头，复用现有 Annex-B `Bytes` 零拷贝） | 原生 `<video>` 硬件解码 H.264/H.265，单条已认证管理端口即可穿越 LAN 与 Tailscale | **最终选用** |
+| 传输模式 | 延迟 | 单核 RV1106 开销与特性 | 适用场景 |
+|---|---|---|---|
+| **内置 Sans-IO WebRTC (`str0m` ICE-lite)** | **~50–120 ms**（UDP 无队头阻塞 + `playout-delay=0ms` + RTCP PLI 秒出关键帧） | 零外部进程、空闲 0 开销；直接打包现有 H.264 Annex-B (STAP-A/FU-A) 与 48kHz Opus RTP，并复用 `control` DataChannel 传输手柄输入；同时绑定 LAN 与 Tailscale IP 宿主候选，HTTP 与移动端 Safari/Chrome 免证书直连 | **默认首选**（独立预览或 H.264 共享会话，显著消除 iOS `ManagedMediaSource` 1~2 秒缓冲延迟） |
+| **纯 Rust fMP4 over WebSocket -> 浏览器 MSE** | ~100–250 ms（桌面）/ ~1–2 s（iOS MMS） | 单条已认证管理端口即可穿越受限网络，支持 H.264 与 H.265 | **自动回退**（活跃 GameStream 使用 H.265/HEVC，或 UDP/ICE 受防火墙阻断超时时 6 秒内无感切换） |
 
 ### H.265 兼容性与单编码器共享规则
 

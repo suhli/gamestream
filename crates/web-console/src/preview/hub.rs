@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use gamestream_server::{PreviewMediaPacket, ServerState};
 use media_core::{AnnexBParser, FrameType, VideoCodec, VideoConfig, VideoError, VideoPayload};
 use serde::Serialize;
@@ -152,8 +153,39 @@ struct ViewerSlot {
     dropped: u64,
 }
 
+/// Zero-copy raw encoded media packet delivered to WebRTC preview viewers (bypasses fMP4 muxing).
+#[derive(Debug, Clone)]
+pub enum RawPreviewPacket {
+    Video {
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        fps: u32,
+        is_keyframe: bool,
+        capture_pts_us: u64,
+        capture_us: u32,
+        encode_us: u32,
+        annex_b: Bytes,
+    },
+    Audio {
+        opus: Bytes,
+        sample_rate: u32,
+        channels: u8,
+        frame_duration_ms: u32,
+    },
+    StatusNotice(String),
+}
+
+struct WebRtcViewerSlot {
+    tx: mpsc::Sender<RawPreviewPacket>,
+    want_audio: bool,
+    awaiting_idr: bool,
+    dropped: u64,
+}
+
 struct StandaloneCapture {
     cancel: Arc<AtomicBool>,
+    idr_flag: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -169,6 +201,7 @@ impl StandaloneCapture {
 struct HubState {
     next_viewer_id: u64,
     viewers: HashMap<u64, ViewerSlot>,
+    webrtc_viewers: HashMap<u64, WebRtcViewerSlot>,
     source_mode: String,
     signal_state: HdmiSignalState,
     width: Option<u32>,
@@ -215,6 +248,7 @@ impl PreviewHub {
             state: StdMutex::new(HubState {
                 next_viewer_id: 1,
                 viewers: HashMap::new(),
+                webrtc_viewers: HashMap::new(),
                 source_mode: "idle".to_string(),
                 signal_state: HdmiSignalState::Unknown,
                 width: None,
@@ -282,7 +316,7 @@ impl PreviewHub {
 
         let (viewer_id, rx, need_standalone) = {
             let mut st = self.state.lock().unwrap();
-            if st.viewers.len() >= self.max_clients {
+            if st.viewers.len() + st.webrtc_viewers.len() >= self.max_clients {
                 return Err(format!(
                     "Maximum concurrent HDMI preview viewers ({}) reached",
                     self.max_clients
@@ -302,7 +336,7 @@ impl PreviewHub {
                     dropped: 0,
                 },
             );
-            let count = st.viewers.len();
+            let count = st.viewers.len() + st.webrtc_viewers.len();
             self.server_state.preview_tap.set_subscriber_count(count);
 
             let need_standalone =
@@ -328,6 +362,57 @@ impl PreviewHub {
         Ok((viewer_id, rx))
     }
 
+    /// Subscribe a low-latency WebRTC preview viewer receiving raw Annex-B video & Opus audio.
+    pub async fn subscribe_webrtc(
+        &self,
+        want_audio: bool,
+    ) -> Result<(u64, mpsc::Receiver<RawPreviewPacket>), String> {
+        let gamestream_active = self.server_state.has_active_pipeline().await;
+
+        let (viewer_id, rx, need_standalone) = {
+            let mut st = self.state.lock().unwrap();
+            if st.viewers.len() + st.webrtc_viewers.len() >= self.max_clients {
+                return Err(format!(
+                    "Maximum concurrent HDMI preview viewers ({}) reached",
+                    self.max_clients
+                ));
+            }
+            let id = st.next_viewer_id;
+            st.next_viewer_id += 1;
+            let (tx, rx) = mpsc::channel(self.max_queue_frames.max(4));
+            st.webrtc_viewers.insert(
+                id,
+                WebRtcViewerSlot {
+                    tx,
+                    want_audio,
+                    awaiting_idr: true,
+                    dropped: 0,
+                },
+            );
+            let count = st.viewers.len() + st.webrtc_viewers.len();
+            self.server_state.preview_tap.set_subscriber_count(count);
+
+            let need_standalone =
+                !gamestream_active && self.standalone.lock().map(|g| g.is_none()).unwrap_or(false);
+            if gamestream_active {
+                st.source_mode = "shared_gamestream".to_string();
+                st.capture_state = "sharing_gamestream".to_string();
+            }
+            (id, rx, need_standalone)
+        };
+
+        if gamestream_active {
+            let _ = self.server_state.request_video_idr().await;
+        } else if need_standalone {
+            if let Err(e) = self.start_standalone_capture() {
+                self.unsubscribe(viewer_id);
+                return Err(e);
+            }
+        }
+
+        Ok((viewer_id, rx))
+    }
+
     /// Update a viewer's audio subscription preference dynamically (mute/unmute).
     pub fn set_viewer_audio(&self, viewer_id: u64, want_audio: bool) {
         if let Ok(mut st) = self.state.lock() {
@@ -336,6 +421,22 @@ impl PreviewHub {
                 if !want_audio {
                     slot.sent_audio_init = false;
                 }
+            }
+            if let Some(slot) = st.webrtc_viewers.get_mut(&viewer_id) {
+                slot.want_audio = want_audio;
+            }
+        }
+    }
+
+    /// Request an immediate hardware IDR keyframe (used by WebRTC RTCP PLI / initial ICE connect).
+    pub async fn request_idr(&self) {
+        if self.server_state.has_active_pipeline().await {
+            let _ = self.server_state.request_video_idr().await;
+            return;
+        }
+        if let Ok(guard) = self.standalone.lock() {
+            if let Some(cap) = guard.as_ref() {
+                cap.idr_flag.store(true, Ordering::Release);
             }
         }
     }
@@ -381,7 +482,8 @@ impl PreviewHub {
     fn remove_viewer_slot(&self, viewer_id: u64) -> bool {
         let mut st = self.state.lock().unwrap();
         st.viewers.remove(&viewer_id);
-        let remaining = st.viewers.len();
+        st.webrtc_viewers.remove(&viewer_id);
+        let remaining = st.viewers.len() + st.webrtc_viewers.len();
         self.server_state
             .preview_tap
             .set_subscriber_count(remaining);
@@ -410,7 +512,7 @@ impl PreviewHub {
         let has_viewers = self
             .state
             .lock()
-            .map(|s| !s.viewers.is_empty())
+            .map(|s| !s.viewers.is_empty() || !s.webrtc_viewers.is_empty())
             .unwrap_or(false);
         self.stop_standalone_capture();
         if has_viewers {
@@ -447,7 +549,7 @@ impl PreviewHub {
                 st.signal_state = HdmiSignalState::Active;
                 st.last_change_unix = now_unix_secs();
             }
-        } else if st.viewers.is_empty() {
+        } else if st.viewers.is_empty() && st.webrtc_viewers.is_empty() {
             st.source_mode = "idle".to_string();
             st.capture_state = "idle".to_string();
             if let Some(probe) = debugfs_probe {
@@ -490,7 +592,7 @@ impl PreviewHub {
                 VideoCodec::H265 => "h265".into(),
             }),
             source_mode: st.source_mode.clone(),
-            preview_viewers: st.viewers.len(),
+            preview_viewers: st.viewers.len() + st.webrtc_viewers.len(),
             preview_max_viewers: self.max_clients,
             preview_dropped_frames: st.dropped_frames
                 + self.total_dropped.load(Ordering::Relaxed)
@@ -518,6 +620,12 @@ impl PreviewHub {
                     v.awaiting_idr = true;
                     v.sent_video_init = false;
                     let _ = v.tx.try_send(PreviewStreamFrame::StatusNotice(
+                        "GameStream session started; sharing live GameStream encoder stream".into(),
+                    ));
+                }
+                for v in st.webrtc_viewers.values_mut() {
+                    v.awaiting_idr = true;
+                    let _ = v.tx.try_send(RawPreviewPacket::StatusNotice(
                         "GameStream session started; sharing live GameStream encoder stream".into(),
                     ));
                 }
@@ -551,6 +659,7 @@ impl PreviewHub {
         preview_cfg.video.bitrate_kbps = preview_cfg.video.bitrate_kbps.min(4_000);
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let idr_flag = Arc::new(AtomicBool::new(true));
         let mut video_src = self
             .server_state
             .backend_factory
@@ -571,6 +680,7 @@ impl PreviewHub {
 
         let tx = self.pkt_tx.clone();
         let cancel_bg = cancel.clone();
+        let idr_bg = idr_flag.clone();
         let exited_flag = self.capture_exited.clone();
         if let Ok(mut g) = exited_flag.0.lock() {
             *g = false;
@@ -599,6 +709,10 @@ impl PreviewHub {
                 let mut parser = AnnexBParser::new(vcfg.codec);
                 video_src.request_idr();
                 while !cancel_bg.load(Ordering::Acquire) {
+                    if idr_bg.swap(false, Ordering::AcqRel) {
+                        video_src.request_idr();
+                        video_enc.request_idr();
+                    }
                     match video_src.next_frame() {
                         Ok(frame) => {
                             let encoded = match frame.payload {
@@ -653,6 +767,7 @@ impl PreviewHub {
 
         *slot = Some(StandaloneCapture {
             cancel,
+            idr_flag,
             thread: Some(thread),
         });
         if let Ok(mut st) = self.state.lock() {
@@ -684,7 +799,7 @@ impl PreviewHub {
 
     fn handle_incoming_packet(&self, pkt: PreviewMediaPacket) {
         let mut st = self.state.lock().unwrap();
-        if st.viewers.is_empty() {
+        if st.viewers.is_empty() && st.webrtc_viewers.is_empty() {
             return;
         }
 
@@ -696,10 +811,10 @@ impl PreviewHub {
                 height,
                 fps,
                 is_keyframe,
+                capture_pts_us,
                 capture_duration_us,
                 encode_duration_us,
                 annex_b,
-                ..
             } => {
                 let codec_changed = st.active_codec != Some(codec)
                     || st.width != Some(width)
@@ -712,6 +827,44 @@ impl PreviewHub {
                 st.width = Some(width);
                 st.height = Some(height);
                 st.fps = Some(fps);
+
+                // 1. Fan out zero-copy raw Annex-B directly to WebRTC viewers
+                if !st.webrtc_viewers.is_empty() {
+                    if codec_changed {
+                        for v in st.webrtc_viewers.values_mut() {
+                            v.awaiting_idr = true;
+                        }
+                    }
+                    for viewer in st.webrtc_viewers.values_mut() {
+                        if viewer.awaiting_idr {
+                            if !is_keyframe {
+                                continue;
+                            }
+                            viewer.awaiting_idr = false;
+                        }
+                        let raw_msg = RawPreviewPacket::Video {
+                            codec,
+                            width,
+                            height,
+                            fps,
+                            is_keyframe,
+                            capture_pts_us,
+                            capture_us: capture_duration_us,
+                            encode_us: encode_duration_us,
+                            annex_b: annex_b.clone(),
+                        };
+                        if viewer.tx.try_send(raw_msg).is_err() {
+                            viewer.dropped += 1;
+                            viewer.awaiting_idr = true;
+                            self.total_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                // 2. Skip fMP4 muxing completely when only WebRTC viewers are connected!
+                if st.viewers.is_empty() {
+                    return;
+                }
 
                 if codec_changed || st.muxer.is_none() {
                     st.muxer = Some(VideoFmp4Muxer::new(codec, width, height, fps));
@@ -789,6 +942,22 @@ impl PreviewHub {
                 frame_duration_ms,
             } => {
                 st.audio_signal = "active".to_string();
+
+                // 1. Direct zero-transcode Opus delivery to WebRTC viewers
+                if !st.webrtc_viewers.is_empty() {
+                    for viewer in st.webrtc_viewers.values_mut() {
+                        if !viewer.want_audio {
+                            continue;
+                        }
+                        let _ = viewer.tx.try_send(RawPreviewPacket::Audio {
+                            opus: opus.clone(),
+                            sample_rate,
+                            channels,
+                            frame_duration_ms,
+                        });
+                    }
+                }
+
                 let any_audio = st.viewers.values().any(|v| v.want_audio);
                 if !any_audio {
                     return;

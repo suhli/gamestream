@@ -32,6 +32,8 @@
   let showController = $state(true);
   let keyboardEnabled = $state(false);
   let wsConnected = $state(false);
+  let dcConnected = $state(false);
+  let transportMode = $state<'idle' | 'webrtc' | 'mse'>('idle');
   let isFullscreen = $state(false);
   let pseudoFullscreen = $state(false);
   let needsManualPlay = $state(false);
@@ -44,14 +46,24 @@
   let previewFps = $state(0);
   let previewBitrateKbps = $state(0);
   let stageCapEncMs = $state(0);
+  let webrtcRttMs = $state<number | null>(null);
   let bufferDelayMs = $state(0);
   let localDropped = $state(0);
+  let webrtcDroppedFrames = $state(0);
 
   let videoEl = $state<HTMLVideoElement | null>(null);
   let audioEl = $state<HTMLAudioElement | null>(null);
   let playerContainer = $state<HTMLDivElement | null>(null);
 
   let ws: WebSocket | null = null;
+  let pc: RTCPeerConnection | null = null;
+  let dc: RTCDataChannel | null = null;
+  let webrtcSessionId: string | null = null;
+  let webrtcFallbackTimer: number | null = null;
+  let lastWebRtcBytes = 0;
+  let lastWebRtcTsMs = 0;
+  let lastJitterDelaySum = 0;
+  let lastJitterEmitted = 0;
   let disposed = false;
   let videoMs: MediaSource | null = null;
   let videoSb: SourceBuffer | null = null;
@@ -70,6 +82,7 @@
 
   const liveHdmi = $derived(appStore.liveState?.hdmi ?? hdmi);
   const inputLockedByStream = $derived(liveHdmi?.source_mode === 'shared_gamestream');
+  const liveControlConnected = $derived(wsConnected || dcConnected);
 
   async function refreshStatus() {
     try {
@@ -103,9 +116,60 @@
     }
   }
 
-  function cleanupMedia() {
+  function teardownWebRtc(useKeepalive = false) {
+    dcConnected = false;
+    if (webrtcFallbackTimer !== null) {
+      window.clearTimeout(webrtcFallbackTimer);
+      webrtcFallbackTimer = null;
+    }
+    if (dc) {
+      const channel = dc;
+      dc = null;
+      channel.onopen = null;
+      channel.onclose = null;
+      channel.onerror = null;
+      channel.onmessage = null;
+      if (channel.readyState === 'open') {
+        try {
+          channel.send(JSON.stringify({ input_reset: true, stop: true }));
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        channel.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (pc) {
+      const conn = pc;
+      pc = null;
+      conn.ontrack = null;
+      conn.oniceconnectionstatechange = null;
+      conn.onconnectionstatechange = null;
+      try {
+        conn.close();
+      } catch {
+        // ignore
+      }
+    }
+    if (webrtcSessionId) {
+      const sid = webrtcSessionId;
+      webrtcSessionId = null;
+      void api.hdmiWebRtcStop(sid, useKeepalive).catch(() => {});
+    }
+    lastWebRtcBytes = 0;
+    lastWebRtcTsMs = 0;
+    lastJitterDelaySum = 0;
+    lastJitterEmitted = 0;
+    webrtcRttMs = null;
+  }
+
+  function cleanupMedia(useKeepalive = false) {
     active = false;
     wsConnected = false;
+    transportMode = 'idle';
     if (statsTimer !== null) {
       window.clearInterval(statsTimer);
       statsTimer = null;
@@ -118,6 +182,7 @@
       window.clearTimeout(hiddenStopTimer);
       hiddenStopTimer = null;
     }
+    teardownWebRtc(useKeepalive);
     if (ws) {
       const sock = ws;
       ws = null;
@@ -194,6 +259,233 @@
     }
   }
 
+  function waitForIceGathering(conn: RTCPeerConnection, timeoutMs: number): Promise<void> {
+    if (conn.iceGatheringState === 'complete') {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        conn.removeEventListener('icegatheringstatechange', onState);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const onState = () => {
+        if (conn.iceGatheringState === 'complete') finish();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      conn.addEventListener('icegatheringstatechange', onState);
+    });
+  }
+
+  async function pollWebRtcStats() {
+    const conn = pc;
+    if (!conn || disposed || !active || transportMode !== 'webrtc') return;
+    try {
+      const reportMap = await conn.getStats();
+      const nowMs = performance.now();
+      reportMap.forEach((raw) => {
+        const stat = raw as Record<string, unknown>;
+        if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+          if (typeof stat.framesPerSecond === 'number') {
+            previewFps = Math.round(stat.framesPerSecond);
+          }
+          if (typeof stat.bytesReceived === 'number') {
+            if (lastWebRtcTsMs > 0 && stat.bytesReceived >= lastWebRtcBytes) {
+              const dtSec = Math.max(0.1, (nowMs - lastWebRtcTsMs) / 1000);
+              previewBitrateKbps = ((stat.bytesReceived - lastWebRtcBytes) * 8) / dtSec / 1000;
+            }
+            lastWebRtcBytes = stat.bytesReceived;
+            lastWebRtcTsMs = nowMs;
+          }
+          if (
+            typeof stat.jitterBufferDelay === 'number' &&
+            typeof stat.jitterBufferEmittedCount === 'number'
+          ) {
+            const dDelay = stat.jitterBufferDelay - lastJitterDelaySum;
+            const dEmitted = stat.jitterBufferEmittedCount - lastJitterEmitted;
+            if (dEmitted > 0 && dDelay >= 0) {
+              bufferDelayMs = Math.round((dDelay / dEmitted) * 1000);
+            }
+            lastJitterDelaySum = stat.jitterBufferDelay;
+            lastJitterEmitted = stat.jitterBufferEmittedCount;
+          }
+          if (typeof stat.framesDropped === 'number') {
+            webrtcDroppedFrames = stat.framesDropped;
+          }
+        } else if (
+          stat.type === 'candidate-pair' &&
+          stat.state === 'succeeded' &&
+          (stat.nominated === true || stat.selected === true) &&
+          typeof stat.currentRoundTripTime === 'number'
+        ) {
+          webrtcRttMs = Math.round(stat.currentRoundTripTime * 1000 * 10) / 10;
+        }
+      });
+    } catch {
+      // ignore transient getStats errors during teardown
+    }
+  }
+
+  function switchToMseFallback(reason?: string) {
+    if (disposed || !active) return;
+    teardownWebRtc(false);
+    if (videoEl) {
+      videoEl.srcObject = null;
+      videoEl.removeAttribute('src');
+    }
+    transportMode = 'mse';
+    playerState = 'connecting';
+    errorText = null;
+    if (reason) {
+      noticeText = reason;
+    }
+    reconnectAttempts = 0;
+    connectWs();
+  }
+
+  async function startWebRtc() {
+    if (disposed || !active) return;
+    transportMode = 'webrtc';
+    playerState = 'connecting';
+    errorText = null;
+    previewMime = 'H.264 (WebRTC)';
+
+    let conn: RTCPeerConnection;
+    try {
+      conn = new RTCPeerConnection({ iceServers: [] });
+    } catch {
+      switchToMseFallback('WebRTC unavailable — using MSE fallback');
+      return;
+    }
+    pc = conn;
+
+    const channel = conn.createDataChannel('control', { ordered: true });
+    dc = channel;
+
+    conn.addTransceiver('video', { direction: 'recvonly' });
+    conn.addTransceiver('audio', { direction: 'recvonly' });
+
+    const remoteStream = new MediaStream();
+
+    conn.ontrack = (ev) => {
+      if (disposed || !active || pc !== conn) return;
+      remoteStream.addTrack(ev.track);
+      if (videoEl && videoEl.srcObject !== remoteStream) {
+        videoEl.srcObject = remoteStream;
+      }
+      if (videoEl) {
+        videoEl.muted = !audioEnabled;
+      }
+      if (ev.track.kind === 'video') {
+        if (webrtcFallbackTimer !== null) {
+          window.clearTimeout(webrtcFallbackTimer);
+          webrtcFallbackTimer = null;
+        }
+        playerState = 'playing';
+        errorText = null;
+        tryPlayVideo();
+      }
+    };
+
+    channel.onopen = () => {
+      if (disposed || !active || dc !== channel) return;
+      dcConnected = true;
+      try {
+        channel.send(JSON.stringify({ audio: audioEnabled }));
+      } catch {
+        // ignore
+      }
+    };
+
+    channel.onclose = () => {
+      if (dc === channel) {
+        dcConnected = false;
+      }
+    };
+
+    channel.onmessage = (ev) => {
+      if (disposed || !active || dc !== channel || typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          message?: string;
+          hdmi?: HdmiStatusSnapshot;
+        };
+        if (msg.hdmi) hdmi = msg.hdmi;
+        if (msg.type === 'notice' && msg.message) noticeText = msg.message;
+        if (msg.type === 'input_error' && msg.message) appStore.toast(msg.message, 'warn');
+        if (msg.type === 'fallback_mse') {
+          switchToMseFallback(msg.message ?? 'Switching to MSE preview');
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    conn.oniceconnectionstatechange = () => {
+      if (disposed || !active || pc !== conn) return;
+      const st = conn.iceConnectionState;
+      if (st === 'connected' || st === 'completed') {
+        if (webrtcFallbackTimer !== null) {
+          window.clearTimeout(webrtcFallbackTimer);
+          webrtcFallbackTimer = null;
+        }
+        errorText = null;
+      } else if (st === 'failed') {
+        if (playerState !== 'playing') {
+          switchToMseFallback('WebRTC UDP unreachable — switched to MSE fallback');
+        } else {
+          playerState = 'error';
+          errorText = 'WebRTC UDP stream disconnected';
+          teardownWebRtc(false);
+        }
+      } else if (st === 'closed' && active && !disposed) {
+        dcConnected = false;
+      }
+    };
+
+    try {
+      const offer = await conn.createOffer();
+      await conn.setLocalDescription(offer);
+      await waitForIceGathering(conn, 250);
+      if (disposed || !active || pc !== conn) return;
+      const offerSdp = conn.localDescription?.sdp ?? offer.sdp ?? '';
+      const res = await api.hdmiWebRtcOffer(offerSdp, audioEnabled);
+      if (disposed || !active || pc !== conn) {
+        void api.hdmiWebRtcStop(res.session_id, false).catch(() => {});
+        return;
+      }
+      webrtcSessionId = res.session_id;
+      await conn.setRemoteDescription({ type: 'answer', sdp: res.sdp });
+
+      // Automatic fallback to MSE if UDP media doesn't arrive within 6s
+      webrtcFallbackTimer = window.setTimeout(() => {
+        webrtcFallbackTimer = null;
+        if (!disposed && active && pc === conn && playerState !== 'playing') {
+          switchToMseFallback('WebRTC handshake timed out — switched to MSE fallback');
+        }
+      }, 6000);
+    } catch (err) {
+      if (disposed || !active || pc !== conn) return;
+      if (err instanceof ApiError && err.code === 'webrtc_hevc_fallback') {
+        switchToMseFallback(err.message);
+      } else if (err instanceof ApiError && err.status === 429) {
+        teardownWebRtc(false);
+        playerState = 'error';
+        errorText = err.message;
+      } else {
+        switchToMseFallback(
+          err instanceof ApiError
+            ? `${err.message} — switched to MSE fallback`
+            : 'WebRTC unavailable — switched to MSE fallback'
+        );
+      }
+    }
+  }
+
   function startPreview() {
     if (disposed) return;
     cleanupMedia();
@@ -203,10 +495,29 @@
     errorText = null;
     noticeText = null;
     reconnectAttempts = 0;
-    connectWs();
+    localDropped = 0;
+    webrtcDroppedFrames = 0;
+    previewFps = 0;
+    previewBitrateKbps = 0;
+    bufferDelayMs = 0;
+
+    const canTryWebRtc =
+      typeof window.RTCPeerConnection === 'function' &&
+      liveHdmi?.active_codec !== 'h265' &&
+      liveHdmi?.active_codec !== 'hevc';
+    if (canTryWebRtc) {
+      void startWebRtc();
+    } else {
+      transportMode = 'mse';
+      connectWs();
+    }
 
     statsTimer = window.setInterval(() => {
       if (disposed || !active) return;
+      if (transportMode === 'webrtc') {
+        void pollWebRtcStats();
+        return;
+      }
       previewFps = frameCountWindow;
       previewBitrateKbps = (byteCountWindow * 8) / 1000;
       frameCountWindow = 0;
@@ -474,6 +785,16 @@
 
   function toggleAudio() {
     audioEnabled = !audioEnabled;
+    if (transportMode === 'webrtc') {
+      if (dc && dc.readyState === 'open') {
+        dc.send(JSON.stringify({ audio: audioEnabled }));
+      }
+      if (videoEl) {
+        videoEl.muted = !audioEnabled;
+        if (audioEnabled && !paused) void videoEl.play().catch(() => {});
+      }
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ audio: audioEnabled }));
     }
@@ -540,6 +861,10 @@
 
   function handlePadStateChange(buttons: SwitchButton[]) {
     if (inputLockedByStream) return;
+    if (dc && dc.readyState === 'open') {
+      dc.send(JSON.stringify({ input: { buttons } }));
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ input: { buttons } }));
     }
@@ -547,6 +872,10 @@
 
   async function handlePadTap(button: SwitchButton | 'unlock') {
     if (inputLockedByStream) return;
+    if (dc && dc.readyState === 'open') {
+      dc.send(JSON.stringify({ input_tap: button, duration_ms: 90 }));
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ input_tap: button, duration_ms: 90 }));
       return;
@@ -569,18 +898,18 @@
   }
 
   function handlePageHide() {
-    if (active || ws) {
-      cleanupMedia();
+    if (active || ws || pc || webrtcSessionId) {
+      cleanupMedia(true);
     }
   }
 
   function handleVisibilityChange() {
     if (document.hidden) {
-      if ((active || ws) && hiddenStopTimer === null) {
+      if ((active || ws || pc) && hiddenStopTimer === null) {
         // Release hardware preview automatically if tab stays hidden / screen locked for >10s
         hiddenStopTimer = window.setTimeout(() => {
           hiddenStopTimer = null;
-          if (document.hidden && (active || ws)) {
+          if (document.hidden && (active || ws || pc)) {
             stopPreview();
           }
         }, 10_000);
@@ -592,7 +921,7 @@
   }
 
   $effect(() => {
-    if (appStore.page !== 'hdmi' && (active || ws)) {
+    if (appStore.page !== 'hdmi' && (active || ws || pc)) {
       cleanupMedia();
     }
   });
@@ -794,12 +1123,28 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300">
+        {#if active && transportMode !== 'idle'}
+          <span
+            class="rounded px-1.5 py-0.5 text-[10px] font-semibold {transportMode === 'webrtc'
+              ? 'bg-emerald-500/20 text-emerald-300'
+              : 'bg-sky-500/20 text-sky-300'}"
+          >
+            {transportMode === 'webrtc' ? 'WebRTC · UDP' : 'MSE · WS'}
+          </span>
+        {/if}
         <span>Codec: {previewMime ?? liveHdmi?.active_codec?.toUpperCase() ?? '—'}</span>
         <span>FPS: {previewFps}</span>
         <span>Bitrate: {previewBitrateKbps.toFixed(0)} kbps</span>
-        <span>Host Stage: {stageCapEncMs.toFixed(1)} ms</span>
-        <span>Buffer Lag: {bufferDelayMs} ms</span>
-        <span>Dropped: {localDropped + (liveHdmi?.preview_dropped_frames ?? 0)}</span>
+        {#if transportMode === 'webrtc'}
+          <span>RTT: {webrtcRttMs !== null ? `${webrtcRttMs.toFixed(1)} ms` : '—'}</span>
+          <span>Jitter Buf: {bufferDelayMs} ms</span>
+        {:else}
+          <span>Host Stage: {stageCapEncMs.toFixed(1)} ms</span>
+          <span>Buffer Lag: {bufferDelayMs} ms</span>
+        {/if}
+        <span>
+          Dropped: {localDropped + webrtcDroppedFrames + (liveHdmi?.preview_dropped_frames ?? 0)}
+        </span>
       </div>
     </div>
   </div>
@@ -807,7 +1152,7 @@
   {#if showController}
     <SwitchPad
       disabled={inputLockedByStream}
-      {wsConnected}
+      wsConnected={liveControlConnected}
       {keyboardEnabled}
       onStateChange={handlePadStateChange}
       onTap={handlePadTap}
