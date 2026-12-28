@@ -370,11 +370,16 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
             log_buffer: Some(log_buffer),
             ..Default::default()
         };
-        Some(
-            web_console::start_web_console(handle.state.clone(), opts)
-                .await
-                .map_err(|e| anyhow!("web console startup failed: {e}"))?,
-        )
+        match web_console::start_web_console(handle.state.clone(), opts).await {
+            Ok(wh) => Some(wh),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Web Management Console failed to start; continuing core GameStream server unaffected"
+                );
+                None
+            }
+        }
     } else {
         None
     };

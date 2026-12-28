@@ -11,7 +11,8 @@
 //! - Tracks staleness explicitly so offline devices are never mistaken for live status.
 //! - Post-wake verification checks HDMI input signal (sending BLE wake != confirmed awake).
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -472,9 +473,17 @@ impl Esp32Manager {
             };
         }
 
-        // Write post-wake A-tap marker compatible with autostart.sh when directory exists
+        // Write and fsync post-wake A-tap marker BEFORE sending BLE wake burst, because Switch 2
+        // Dock may power-cycle USB/PicoKVM within ~2s of waking.
         if let Some(parent) = self.conf_path.parent() {
-            let _ = fs::write(parent.join("wake_pending_tap_a"), b"1\n");
+            let marker = parent.join("wake_pending_tap_a");
+            if let Ok(mut f) = File::create(&marker) {
+                let _ = f.write_all(b"1\n");
+                let _ = f.sync_all();
+            }
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
         }
 
         // Attempt 1
@@ -696,13 +705,24 @@ pub fn save_waker_conf(path: &Path, conf: &WakerConf) -> Result<(), String> {
         conf.id, conf.host, conf.port, conf.token
     );
     let tmp = path.with_extension("conf.tmp");
-    fs::write(&tmp, body).map_err(|e| format!("write temp waker.conf: {e}"))?;
+    {
+        let mut f = File::create(&tmp).map_err(|e| format!("create temp waker.conf: {e}"))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| format!("write temp waker.conf: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync temp waker.conf: {e}"))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, path).map_err(|e| format!("atomic rename waker.conf: {e}"))?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 

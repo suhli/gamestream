@@ -7,7 +7,8 @@
 //! - Atomic TOML config writes (`tmp` -> validate -> `rename`) prevent unbootable corrupt configs.
 //! - Never modifies vendor init scripts, `/etc/inittab`, EDID, DTB, or firmware.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -302,10 +303,21 @@ impl SystemManager {
         reparsed.resolve_effective_ports()?;
 
         let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, serialized.as_bytes())
-            .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+            f.write_all(serialized.as_bytes())
+                .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("failed to fsync {}: {e}", tmp.display()))?;
+        }
         fs::rename(&tmp, path)
             .map_err(|e| format!("failed to atomically replace {}: {e}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         info!(path = %path.display(), "saved validated streamd configuration atomically");
         Ok(EditableConfigDto::from_config(&reparsed))
     }

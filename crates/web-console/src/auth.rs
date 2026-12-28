@@ -10,7 +10,8 @@
 //! - Per-IP rate limiting for login attempts and sensitive operations.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::RngCore;
 use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
@@ -110,9 +112,29 @@ impl AuthManager {
         let creds = if creds_path.exists() {
             let text = fs::read_to_string(&creds_path)
                 .map_err(|e| format!("read {}: {e}", creds_path.display()))?;
-            let parsed: StoredAdminCredentials = serde_json::from_str(&text)
-                .map_err(|e| format!("corrupt {}: {e}", creds_path.display()))?;
-            Some(parsed)
+            if text.trim().is_empty() {
+                warn!(
+                    path = %creds_path.display(),
+                    "web_auth.json is empty (likely unclean power cut); resetting to uninitialized setup state"
+                );
+                let _ = fs::remove_file(&creds_path);
+                None
+            } else {
+                match serde_json::from_str::<StoredAdminCredentials>(&text) {
+                    Ok(parsed) => Some(parsed),
+                    Err(e) => {
+                        let backup = creds_path.with_extension("json.corrupt");
+                        let _ = fs::rename(&creds_path, &backup);
+                        warn!(
+                            path = %creds_path.display(),
+                            backup = %backup.display(),
+                            error = %e,
+                            "web_auth.json is corrupt; quarantined and reset to uninitialized setup state"
+                        );
+                        None
+                    }
+                }
+            }
         } else {
             None
         };
@@ -388,13 +410,26 @@ fn persist_credentials(path: &Path, creds: &StoredAdminCredentials) -> Result<()
     let json = serde_json::to_string_pretty(creds)
         .map_err(|e| AuthError::Storage(format!("serialize credentials: {e}")))?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| AuthError::Storage(format!("write temp auth file: {e}")))?;
+    {
+        let mut f = File::create(&tmp)
+            .map_err(|e| AuthError::Storage(format!("create temp auth file: {e}")))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| AuthError::Storage(format!("write temp auth file: {e}")))?;
+        // Flush data to eMMC before rename so sudden USB/dock power cuts never leave a 0-byte file
+        f.sync_all()
+            .map_err(|e| AuthError::Storage(format!("fsync temp auth file: {e}")))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, path).map_err(|e| AuthError::Storage(format!("atomic rename auth: {e}")))?;
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -535,6 +570,27 @@ mod tests {
             auth.login("admin", "NewStrongPass!99", attacker),
             Err(AuthError::RateLimited { .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_or_corrupt_auth_file_recovers_gracefully_after_power_cut() {
+        let dir =
+            std::env::temp_dir().join(format!("gs-web-auth-corrupt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let auth_path = dir.join("web_auth.json");
+
+        // Simulate 0-byte file left after sudden ext4 power cut
+        fs::write(&auth_path, b"").unwrap();
+        let auth = AuthManager::load_or_create(&dir, Duration::from_secs(3600)).unwrap();
+        assert!(!auth.is_initialized());
+
+        // Simulate truncated JSON
+        fs::write(&auth_path, b"{\"version\":1,").unwrap();
+        let auth2 = AuthManager::load_or_create(&dir, Duration::from_secs(3600)).unwrap();
+        assert!(!auth2.is_initialized());
+        assert!(dir.join("web_auth.json.corrupt").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
