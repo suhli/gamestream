@@ -273,14 +273,26 @@
             <span class="text-[var(--fg-muted)]">Web Console Port</span>
             <input
               type="number"
-              min="1024"
+              min="80"
               max="65535"
               bind:value={cfg.web_console_port}
               disabled={!cfgWritable}
               class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-2.5 py-1.5 font-mono"
             />
           </label>
-          <label class="block sm:col-span-2 lg:col-span-3">
+          <label class="block">
+            <span class="text-[var(--fg-muted)]">{appStore.t.devices.wakePostTapLabel}</span>
+            <select
+              bind:value={cfg.wake_post_tap}
+              disabled={!cfgWritable}
+              class="mt-1 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-2.5 py-1.5 font-mono"
+            >
+              <option value="none">{appStore.t.devices.wakeTapNone}</option>
+              <option value="once">{appStore.t.devices.wakeTapOnce}</option>
+              <option value="triple">{appStore.t.devices.wakeTapTriple}</option>
+            </select>
+          </label>
+          <label class="block sm:col-span-2 lg:col-span-2">
             <span class="text-[var(--fg-muted)]">Web Console Allowed CIDRs (comma-separated)</span>
             <input
               type="text"

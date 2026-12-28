@@ -80,8 +80,8 @@
   });
 </script>
 
-<div class="space-y-5">
-  <div class="flex flex-wrap items-start justify-between gap-3">
+<div class="flex flex-col gap-4 md:h-full md:min-h-0">
+  <div class="flex shrink-0 flex-wrap items-start justify-between gap-3">
     <div>
       <h1 class="text-xl font-bold tracking-tight">{appStore.t.overview.title}</h1>
       <p class="mt-0.5 text-xs text-[var(--fg-muted)]">{appStore.t.overview.subtitle}</p>
@@ -93,7 +93,7 @@
   </div>
 
   {#if pendingPin}
-    <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-3">
+    <div class="flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/12 px-4 py-2.5">
       <div class="flex items-center gap-2.5 text-sm">
         <KeyRound class="h-4 w-4 text-amber-500" />
         <span class="font-medium">
@@ -113,7 +113,7 @@
   {/if}
 
   <!-- Quick Actions -->
-  <Card title={appStore.t.overview.quickActions} subtitle={appStore.t.overview.previewNotAuto}>
+  <Card title={appStore.t.overview.quickActions} subtitle={appStore.t.overview.previewNotAuto} className="shrink-0" bodyClass="px-4 py-3">
     <div class="flex flex-wrap gap-2">
       <Button variant="primary" size="sm" loading={waking} onclick={handleWake}>
         <Power class="h-3.5 w-3.5" />
@@ -147,7 +147,7 @@
     </div>
   {:else if data}
     <!-- Primary Status Grid -->
-    <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+    <div class="grid shrink-0 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">
       <!-- GameStream Service -->
       <Card title={appStore.t.overview.serviceStatus}>
         <div class="flex items-center justify-between">
@@ -283,7 +283,7 @@
     </div>
 
     <!-- Hardware, Active Session, Telemetry -->
-    <div class="grid gap-4 lg:grid-cols-3">
+    <div class="grid shrink-0 gap-3.5 lg:grid-cols-3">
       <Card title={appStore.t.overview.hardwareHealth}>
         <div class="space-y-3 text-xs">
           <div class="flex items-center justify-between">
@@ -403,8 +403,12 @@
       </Card>
     </div>
 
-    <!-- Recent Alerts -->
-    <Card title={appStore.t.overview.recentAlerts}>
+    <!-- Recent Alerts (independent scrollable list on desktop) -->
+    <Card
+      title={appStore.t.overview.recentAlerts}
+      className="md:flex md:min-h-0 md:flex-1 md:flex-col"
+      bodyClass="p-4 md:min-h-0 md:flex-1 md:overflow-y-auto"
+    >
       {#if data.alerts.length === 0}
         <p class="text-xs text-[var(--fg-muted)]">{appStore.t.overview.noAlerts}</p>
       {:else}

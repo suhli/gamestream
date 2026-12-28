@@ -83,7 +83,7 @@ stats_log_interval_secs = 0
 # First login requires creating an admin password (no default password).
 enabled = true
 bind_addr = "0.0.0.0"
-port = 8080
+port = 80
 # Allow loopback, RFC1918 LAN, and Tailscale CGNAT/ULA subnets only (blocks public internet IPs).
 allowed_cidrs = [
   "127.0.0.0/8",
@@ -107,3 +107,5 @@ waker_conf_path = "/userdata/gamestream/data/waker.conf"
 tailscale_socket = "/run/tailscale/tailscaled.sock"
 tailscale_state = "/userdata/tailscale/tailscaled.state"
 scripts_dir = "/userdata/gamestream"
+# Post-BLE-wake USB HID A-button tap: "none", "once" (default), or "triple" (unlock lock screen)
+wake_post_tap = "once"

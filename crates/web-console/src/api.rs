@@ -271,6 +271,8 @@ async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
                 Err(e) => HttpResponse::error_json(400, "esp32_reboot_unsupported", e),
             }
         }
+        ("PUT", "/api/v1/esp32/wake-config") => handle_esp32_wake_config(req, ctx).await,
+        ("POST", "/api/v1/esp32/hid-action") => handle_esp32_hid_action(req, ctx).await,
 
         // HDMI status & reinit
         ("GET", "/api/v1/hdmi/status") => {
@@ -313,7 +315,7 @@ async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
                 "writable": ctx.system.config_path().is_some(),
             }))
         }
-        ("PUT", "/api/v1/system/config") => handle_system_config_save(req, ctx),
+        ("PUT", "/api/v1/system/config") => handle_system_config_save(req, ctx).await,
 
         _ => HttpResponse::error_json(404, "not_found", "API endpoint not found"),
     }
@@ -650,6 +652,61 @@ async fn handle_esp32_pair(req: &HttpRequest, ctx: &ConsoleContext) -> HttpRespo
     {
         Ok(st) => HttpResponse::json_ok(&st),
         Err(e) => HttpResponse::error_json(502, "esp32_pair_failed", e),
+    }
+}
+
+async fn handle_esp32_wake_config(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
+    let mode = serde_json::from_slice::<serde_json::Value>(&req.body)
+        .ok()
+        .and_then(|v| {
+            v.get("wake_post_tap")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string())
+        });
+    let Some(mode) = mode else {
+        return HttpResponse::error_json(
+            400,
+            "missing_field",
+            "Expected wake_post_tap: \"none\" | \"once\" | \"triple\"",
+        );
+    };
+    let canonical = match ctx.esp32.set_wake_post_tap(&mode).await {
+        Ok(c) => c,
+        Err(e) => return HttpResponse::error_json(400, "invalid_wake_post_tap", e),
+    };
+    let mut persisted = false;
+    if ctx.system.config_path().is_some() {
+        let mut dto = ctx.system.read_editable_config();
+        dto.wake_post_tap = canonical.to_string();
+        if ctx.system.save_editable_config(&dto).is_ok() {
+            persisted = true;
+        }
+    }
+    HttpResponse::json_ok(&serde_json::json!({
+        "ok": true,
+        "wake_post_tap": canonical,
+        "persisted": persisted,
+    }))
+}
+
+async fn handle_esp32_hid_action(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
+    let action = serde_json::from_slice::<serde_json::Value>(&req.body)
+        .ok()
+        .and_then(|v| {
+            v.get("action")
+                .and_then(|a| a.as_str())
+                .map(|s| s.to_string())
+        });
+    let Some(action) = action else {
+        return HttpResponse::error_json(
+            400,
+            "missing_field",
+            "Expected action: a | unlock | home",
+        );
+    };
+    match ctx.esp32.send_hid_action(&action).await {
+        Ok(msg) => HttpResponse::json_ok(&serde_json::json!({ "ok": true, "message": msg })),
+        Err(e) => HttpResponse::error_json(400, "hid_action_failed", e),
     }
 }
 
@@ -1021,7 +1078,7 @@ async fn handle_system_action(req: &HttpRequest, ctx: &ConsoleContext) -> HttpRe
     }
 }
 
-fn handle_system_config_save(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
+async fn handle_system_config_save(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
     if let Err(e) = ctx.auth.check_sensitive_rate_limit(req.peer_addr.ip()) {
         return map_auth_error(e);
     }
@@ -1029,12 +1086,15 @@ fn handle_system_config_save(req: &HttpRequest, ctx: &ConsoleContext) -> HttpRes
         return HttpResponse::error_json(400, "invalid_json", "Invalid configuration payload");
     };
     match ctx.system.save_editable_config(&dto) {
-        Ok(saved) => HttpResponse::json_ok(&serde_json::json!({
-            "ok": true,
-            "config": saved,
-            "restart_required": true,
-            "message": "Configuration validated and saved atomically; restart GameStream service to apply network/pipeline changes",
-        })),
+        Ok(saved) => {
+            let _ = ctx.esp32.set_wake_post_tap(&saved.wake_post_tap).await;
+            HttpResponse::json_ok(&serde_json::json!({
+                "ok": true,
+                "config": saved,
+                "restart_required": true,
+                "message": "Configuration validated and saved atomically; restart GameStream service to apply network/pipeline changes",
+            }))
+        }
         Err(e) => HttpResponse::error_json(400, "config_validation_failed", e),
     }
 }

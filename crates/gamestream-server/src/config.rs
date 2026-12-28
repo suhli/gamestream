@@ -109,6 +109,8 @@ pub struct WebConsoleSettings {
     pub tailscale_state: PathBuf,
     /// Directory containing deployment helper scripts (`start.sh`, `stop.sh`, `wake`, `usb-gamepad.sh`).
     pub scripts_dir: PathBuf,
+    /// Post-BLE-wake USB HID A-button tap behavior: `"none"`, `"once"` (default), or `"triple"` (unlock).
+    pub wake_post_tap: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +223,7 @@ impl Default for WebConsoleSettings {
             tailscale_socket: "/run/tailscale/tailscaled.sock".to_string(),
             tailscale_state: PathBuf::from("/userdata/tailscale/tailscaled.state"),
             scripts_dir: PathBuf::from("."),
+            wake_post_tap: "once".to_string(),
         }
     }
 }

@@ -114,7 +114,8 @@ tls_enabled = false
 | `POST` | `/api/v1/clients/clear` | Cookie + CSRF（限流） | 清除全部配对（需 `confirm: true`） |
 | `POST` | `/api/v1/session/{terminate,idr,bitrate}` | Cookie + CSRF | 结束会话 / 请求 IDR / 动态调整码率 |
 | `GET` | `/api/v1/esp32/status` | Cookie | 查询 ESP32 实时或缓存状态 |
-| `POST` | `/api/v1/esp32/{discover,pair,unpair,learn,wake,reboot}` | Cookie + CSRF | ESP32 发现、配对、学习、唤醒（含 HDMI 验证）与受控重启 |
+| `POST` | `/api/v1/esp32/{discover,pair,unpair,learn,wake,reboot,hid-action}` | Cookie + CSRF | ESP32 发现、配对、学习、唤醒（含 HDMI 验证）、受控重启与 USB HID 按键（`a`/`unlock`/`home`） |
+| `PUT` | `/api/v1/esp32/wake-config` | Cookie + CSRF | 配置并持久化唤醒后自动 USB 按 A 键策略（`none` / `once` / `triple`） |
 | `GET` | `/api/v1/hdmi/status` | Cookie | HDMI 输入信号与预览状态 |
 | `POST` | `/api/v1/hdmi/reinit` | Cookie + CSRF | 受控重初始化采集（活跃串流时仅发 IDR） |
 | `GET` | `/api/v1/hdmi/preview/ws` | Cookie（WS 升级） | 二进制 fMP4/MSE 实时预览流（`0x01` VideoInit, `0x02` VideoSeg, `0x03` AudioInit, `0x04` AudioSeg） |

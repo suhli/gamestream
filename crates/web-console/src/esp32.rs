@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -110,7 +111,28 @@ pub struct Esp32StatusSnapshot {
     pub last_heartbeat_unix: Option<u64>,
     pub stale: bool,
     pub last_error: Option<String>,
+    pub wake_post_tap: String,
     pub wake_status: WakeAttemptSummary,
+}
+
+/// Normalize a user-provided post-wake A-tap policy string into `(canonical_str, tap_count)`.
+pub fn parse_wake_post_tap(raw: &str) -> Result<(&'static str, u8), String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "0" | "off" => Ok(("none", 0)),
+        "once" | "1" => Ok(("once", 1)),
+        "triple" | "3" | "unlock" => Ok(("triple", 3)),
+        other => Err(format!(
+            "invalid wake_post_tap `{other}` (expected \"none\", \"once\", or \"triple\")"
+        )),
+    }
+}
+
+fn tap_count_to_label(count: u8) -> &'static str {
+    match count {
+        0 => "none",
+        3 => "triple",
+        _ => "once",
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,16 +197,29 @@ struct Esp32Runtime {
 /// Manages ESP32 BLE waker discovery, health polling, pairing, learning, and wake requests.
 pub struct Esp32Manager {
     conf_path: PathBuf,
+    scripts_dir: PathBuf,
     discovery_port: u16,
+    wake_post_tap_count: AtomicU8,
     runtime: Mutex<Esp32Runtime>,
 }
 
 impl Esp32Manager {
     pub fn new(conf_path: PathBuf) -> Arc<Self> {
-        Self::with_discovery_port(conf_path, ESP32_DISCOVERY_UDP_PORT)
+        Self::with_options(
+            conf_path,
+            PathBuf::from("."),
+            ESP32_DISCOVERY_UDP_PORT,
+            "once",
+        )
     }
 
-    pub fn with_discovery_port(conf_path: PathBuf, discovery_port: u16) -> Arc<Self> {
+    pub fn with_options(
+        conf_path: PathBuf,
+        scripts_dir: PathBuf,
+        discovery_port: u16,
+        wake_post_tap: &str,
+    ) -> Arc<Self> {
+        let (tap_label, tap_count) = parse_wake_post_tap(wake_post_tap).unwrap_or(("once", 1));
         let initial_conf = load_waker_conf(&conf_path);
         let initial_snap = match initial_conf {
             Some(c) => Esp32StatusSnapshot {
@@ -210,6 +245,7 @@ impl Esp32Manager {
                 last_heartbeat_unix: None,
                 stale: true,
                 last_error: None,
+                wake_post_tap: tap_label.to_string(),
                 wake_status: WakeAttemptSummary::default(),
             },
             None => Esp32StatusSnapshot {
@@ -235,13 +271,16 @@ impl Esp32Manager {
                 last_heartbeat_unix: None,
                 stale: false,
                 last_error: None,
+                wake_post_tap: tap_label.to_string(),
                 wake_status: WakeAttemptSummary::default(),
             },
         };
 
         Arc::new(Self {
             conf_path,
+            scripts_dir,
             discovery_port,
+            wake_post_tap_count: AtomicU8::new(tap_count),
             runtime: Mutex::new(Esp32Runtime {
                 snapshot: initial_snap,
                 last_wake_trigger: None,
@@ -249,6 +288,66 @@ impl Esp32Manager {
                 discovery_in_flight: false,
             }),
         })
+    }
+
+    pub fn wake_post_tap(&self) -> &'static str {
+        tap_count_to_label(self.wake_post_tap_count.load(Ordering::Relaxed))
+    }
+
+    pub async fn set_wake_post_tap(&self, mode: &str) -> Result<&'static str, String> {
+        let (label, count) = parse_wake_post_tap(mode)?;
+        self.wake_post_tap_count.store(count, Ordering::Relaxed);
+        let mut rt = self.runtime.lock().await;
+        rt.snapshot.wake_post_tap = label.to_string();
+        Ok(label)
+    }
+
+    /// Execute an allowlisted USB HID button action via `<scripts_dir>/wake <action>` (no shell).
+    pub async fn send_hid_action(&self, action: &str) -> Result<String, String> {
+        let arg = match action {
+            "a" => "a",
+            "unlock" => "unlock",
+            "home" => "home",
+            other => {
+                return Err(format!(
+                    "unsupported HID action `{other}` (expected \"a\", \"unlock\", or \"home\")"
+                ));
+            }
+        };
+        let wake_bin = self.scripts_dir.join("wake");
+        if !wake_bin.is_file() {
+            return Err(format!(
+                "USB HID helper script not found at {}",
+                wake_bin.display()
+            ));
+        }
+        let arg_owned = arg.to_string();
+        let output = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&wake_bin)
+                .arg(&arg_owned)
+                .output()
+        })
+        .await
+        .map_err(|e| format!("HID action task failed: {e}"))?
+        .map_err(|e| format!("failed to run wake helper: {e}"))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            Ok(if stdout.is_empty() {
+                format!("USB HID `{arg}` sent")
+            } else {
+                stdout
+            })
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                format!(
+                    "USB HID `{arg}` failed (ensure Switch 2 is awake and USB UDC is configured)"
+                )
+            } else {
+                stderr
+            })
+        }
     }
 
     /// Return cached snapshot, marking stale if last heartbeat exceeded threshold.
@@ -473,13 +572,19 @@ impl Esp32Manager {
             };
         }
 
-        // Write and fsync post-wake A-tap marker BEFORE sending BLE wake burst, because Switch 2
-        // Dock may power-cycle USB/PicoKVM within ~2s of waking.
+        // Persist configured post-wake A-tap policy (`none`/`once`/`triple`) BEFORE sending BLE wake,
+        // because Switch 2 Dock may power-cycle USB/PicoKVM within ~2s of waking.
+        let tap_count = self.wake_post_tap_count.load(Ordering::Relaxed);
         if let Some(parent) = self.conf_path.parent() {
             let marker = parent.join("wake_pending_tap_a");
-            if let Ok(mut f) = File::create(&marker) {
-                let _ = f.write_all(b"1\n");
-                let _ = f.sync_all();
+            if tap_count == 0 {
+                let _ = fs::remove_file(&marker);
+            } else {
+                let content = if tap_count >= 3 { b"3\n" } else { b"1\n" };
+                if let Ok(mut f) = File::create(&marker) {
+                    let _ = f.write_all(content);
+                    let _ = f.sync_all();
+                }
             }
             if let Ok(dir) = File::open(parent) {
                 let _ = dir.sync_all();
@@ -529,15 +634,37 @@ impl Esp32Manager {
                 rt.snapshot.wake_status = s.clone();
                 drop(rt);
 
-                // Spawn bounded post-wake HDMI verification task (checks every 2s for 20s)
+                // Spawn bounded post-wake verification task (checks every 1.5s for ~21s):
+                // - If PicoKVM stayed powered on (did NOT reboot) and UDC transitions to `configured`,
+                //   consume the marker and perform the configured 1x or 3x A tap automatically.
+                // - Also verifies HDMI input signal activation.
                 let mgr = Arc::clone(self);
                 tokio::spawn(async move {
                     let mut verified = false;
-                    for _ in 0..10 {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    let mut tapped_in_proc = false;
+                    for _ in 0..14 {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if !tapped_in_proc && tap_count > 0 && is_linux_udc_configured() {
+                            tapped_in_proc = true;
+                            if let Some(parent) = mgr.conf_path.parent() {
+                                let _ = fs::remove_file(parent.join("wake_pending_tap_a"));
+                            }
+                            tokio::time::sleep(Duration::from_millis(1200)).await;
+                            for i in 0..tap_count {
+                                if let Err(e) = mgr.send_hid_action("a").await {
+                                    warn!(tap = i + 1, error = %e, "in-process post-wake A tap failed");
+                                    break;
+                                }
+                                if i + 1 < tap_count {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                        }
                         if check_hdmi_active().await {
                             verified = true;
-                            break;
+                            if tapped_in_proc || tap_count == 0 {
+                                break;
+                            }
                         }
                     }
                     let mut rt = mgr.runtime.lock().await;
@@ -874,6 +1001,26 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+fn is_linux_udc_configured() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(entries) = fs::read_dir("/sys/class/udc") {
+            for entry in entries.flatten() {
+                if let Ok(st) = fs::read_to_string(entry.path().join("state")) {
+                    if st.trim() == "configured" {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn now_unix_secs() -> u64 {

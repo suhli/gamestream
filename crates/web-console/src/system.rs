@@ -113,6 +113,12 @@ pub struct EditableConfigDto {
     pub web_console_bind_addr: String,
     pub web_console_allowed_cidrs: Vec<String>,
     pub web_console_allowed_interfaces: Vec<String>,
+    #[serde(default = "default_wake_post_tap")]
+    pub wake_post_tap: String,
+}
+
+fn default_wake_post_tap() -> String {
+    "once".to_string()
 }
 
 impl EditableConfigDto {
@@ -143,6 +149,7 @@ impl EditableConfigDto {
             web_console_bind_addr: cfg.web_console.bind_addr.to_string(),
             web_console_allowed_cidrs: cfg.web_console.allowed_cidrs.clone(),
             web_console_allowed_interfaces: cfg.web_console.allowed_interfaces.clone(),
+            wake_post_tap: cfg.web_console.wake_post_tap.clone(),
         }
     }
 
@@ -183,14 +190,18 @@ impl EditableConfigDto {
         ) {
             return Err("log_level must be one of error, warn, info, debug, trace".into());
         }
-        if self.web_console_port < 1024 {
-            return Err("web_console_port must be >= 1024".into());
+        if self.web_console_port != 80
+            && self.web_console_port != 443
+            && self.web_console_port < 1024
+        {
+            return Err("web_console_port must be 80, 443, or >= 1024".into());
         }
         let web_bind: std::net::IpAddr = self
             .web_console_bind_addr
             .parse()
             .map_err(|_| "invalid web_console_bind_addr IP address".to_string())?;
         CidrAllowlist::from_strings(&self.web_console_allowed_cidrs)?;
+        let (canonical_tap, _) = crate::esp32::parse_wake_post_tap(&self.wake_post_tap)?;
 
         let codec = match self.video_codec.to_ascii_lowercase().as_str() {
             "h264" => VideoCodec::H264,
@@ -221,6 +232,7 @@ impl EditableConfigDto {
         next.web_console.bind_addr = web_bind;
         next.web_console.allowed_cidrs = self.web_console_allowed_cidrs.clone();
         next.web_console.allowed_interfaces = self.web_console_allowed_interfaces.clone();
+        next.web_console.wake_post_tap = canonical_tap.to_string();
 
         // Validate effective ports and check for any TCP/UDP conflict before writing
         next.resolve_effective_ports()?;

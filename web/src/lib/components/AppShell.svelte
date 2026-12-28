@@ -47,7 +47,7 @@
   }
 </script>
 
-<div class="flex min-h-screen bg-[var(--bg)] text-[var(--fg)]">
+<div class="flex min-h-screen bg-[var(--bg)] text-[var(--fg)] md:h-screen md:overflow-hidden">
   <!-- Desktop collapsible sidebar -->
   <aside
     class="sticky top-0 hidden h-screen shrink-0 flex-col border-r border-[var(--border)] bg-[var(--card)] transition-[width] duration-200 md:flex {appStore.sidebarCollapsed
@@ -116,7 +116,7 @@
   </aside>
 
   <!-- Main viewport -->
-  <div class="flex min-w-0 flex-1 flex-col">
+  <div class="flex min-w-0 flex-1 flex-col md:h-screen md:min-h-0 md:overflow-hidden">
     <!-- Top bar -->
     <header class="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--card)]/90 px-4 backdrop-blur-md">
       <div class="flex min-w-0 items-center gap-2">
@@ -229,7 +229,11 @@
     {/if}
 
     <!-- Page content -->
-    <main class="mx-auto w-full max-w-7xl flex-1 p-4 pb-20 md:p-6 md:pb-6">
+    <main
+      class="mx-auto w-full max-w-7xl flex-1 p-4 pb-20 md:min-h-0 md:p-5 md:pb-5 {appStore.page === 'overview'
+        ? 'md:flex md:flex-col md:overflow-hidden'
+        : 'md:overflow-y-auto'}"
+    >
       {@render children()}
     </main>
 

@@ -5,12 +5,14 @@
     title = '',
     subtitle = '',
     className = '',
+    bodyClass = 'p-4',
     actions,
     children,
   }: {
     title?: string;
     subtitle?: string;
     className?: string;
+    bodyClass?: string;
     actions?: Snippet;
     children: Snippet;
   } = $props();
@@ -36,7 +38,7 @@
       {/if}
     </header>
   {/if}
-  <div class="p-4">
+  <div class={bodyClass}>
     {@render children()}
   </div>
 </section>

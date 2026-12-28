@@ -133,6 +133,7 @@ export interface Esp32StatusSnapshot {
   last_heartbeat_unix: number | null;
   stale: boolean;
   last_error: string | null;
+  wake_post_tap: 'none' | 'once' | 'triple';
   wake_status: WakeAttemptSummary;
 }
 
@@ -429,6 +430,7 @@ export interface EditableConfigDto {
   web_console_bind_addr: string;
   web_console_allowed_cidrs: string[];
   web_console_allowed_interfaces: string[];
+  wake_post_tap: 'none' | 'once' | 'triple';
 }
 
 export interface OverviewResponse {

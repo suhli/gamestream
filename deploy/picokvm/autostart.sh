@@ -142,20 +142,44 @@ do_boot() {
         if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
             if "${SCRIPT_DIR}/usb-gamepad.sh" enable; then
                 log "USB HID gamepad enabled (uevent storm prevented)."
-                # One-shot post-BLE-wake A tap: if ./wake just woke Switch 2 from sleep,
-                # tap A once right after USB enumeration (~6-8s after wake) so Switch 2
-                # dismisses the wake prompt and stays awake in the Home menu.
+                # One-shot post-BLE-wake A tap: if ./wake or Web Console just woke Switch 2,
+                # read tap count ("1"/"once" = 1 tap, "3"/"triple" = 3 taps to unlock, "0"/"none" = skip)
+                # and wait briefly for Switch 2 USB UDC to reach `configured` before tapping.
                 wake_marker="${SCRIPT_DIR}/data/wake_pending_tap_a"
                 if [ -f "$wake_marker" ]; then
-                    udc_state="$(cat "/sys/class/udc/${cur_udc}/state" 2>/dev/null || echo unknown)"
+                    tap_mode="$(tr -d ' \r\n' < "$wake_marker" 2>/dev/null || echo 1)"
                     rm -f "$wake_marker"
                     sync
-                    if [ "$udc_state" = "configured" ] && [ -x "${SCRIPT_DIR}/wake" ]; then
-                        log "Post-BLE-wake marker detected with UDC=configured; tapping A once to keep Switch 2 awake..."
-                        sleep 1.5
-                        "${SCRIPT_DIR}/wake" a || log "WARNING: post-wake A tap failed (non-fatal)."
+                    tap_count=1
+                    case "$tap_mode" in
+                        0|none|off|false) tap_count=0 ;;
+                        3|triple|unlock)  tap_count=3 ;;
+                        *)                tap_count=1 ;;
+                    esac
+                    if [ "$tap_count" -gt 0 ] && [ -x "${SCRIPT_DIR}/wake" ]; then
+                        u_wait=0
+                        udc_state="$(cat "/sys/class/udc/${cur_udc}/state" 2>/dev/null || echo unknown)"
+                        while [ "$udc_state" != "configured" ] && [ "$u_wait" -lt 16 ]; do
+                            sleep 0.5
+                            udc_state="$(cat "/sys/class/udc/${cur_udc}/state" 2>/dev/null || echo unknown)"
+                            u_wait=$((u_wait + 1))
+                        done
+                        if [ "$udc_state" = "configured" ]; then
+                            log "Post-BLE-wake marker detected (mode=${tap_mode}, taps=${tap_count}) with UDC=configured; tapping A..."
+                            sleep 1.5
+                            n=1
+                            while [ "$n" -le "$tap_count" ]; do
+                                "${SCRIPT_DIR}/wake" a || log "WARNING: post-wake A tap ${n}/${tap_count} failed (non-fatal)."
+                                if [ "$n" -lt "$tap_count" ]; then
+                                    usleep 250000 2>/dev/null || sleep 0.25
+                                fi
+                                n=$((n + 1))
+                            done
+                        else
+                            log "Cleared stale post-BLE-wake marker after wait (UDC state=${udc_state})."
+                        fi
                     else
-                        log "Cleared stale post-BLE-wake marker (UDC state=${udc_state})."
+                        log "Post-BLE-wake A tap disabled by marker (mode=${tap_mode})."
                     fi
                 fi
             else

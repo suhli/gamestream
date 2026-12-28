@@ -145,6 +145,16 @@ export const api = {
   esp32Wake: () => request<WakeAttemptSummary>('/api/v1/esp32/wake', { method: 'POST' }),
   esp32Reboot: () =>
     request<{ ok: boolean; message: string }>('/api/v1/esp32/reboot', { method: 'POST' }),
+  esp32SetWakeConfig: (wake_post_tap: 'none' | 'once' | 'triple') =>
+    request<{ ok: boolean; wake_post_tap: 'none' | 'once' | 'triple'; persisted: boolean }>(
+      '/api/v1/esp32/wake-config',
+      { method: 'PUT', body: { wake_post_tap } }
+    ),
+  esp32HidAction: (action: 'a' | 'unlock' | 'home') =>
+    request<{ ok: boolean; message: string }>('/api/v1/esp32/hid-action', {
+      method: 'POST',
+      body: { action },
+    }),
 
   hdmiStatus: () => request<HdmiStatusSnapshot>('/api/v1/hdmi/status'),
   hdmiReinit: () =>

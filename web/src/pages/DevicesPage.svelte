@@ -18,6 +18,8 @@
   let busyWake = $state(false);
   let busyLearn = $state(false);
   let busyPair = $state(false);
+  let busyTapCfg = $state(false);
+  let busyHid = $state<string | null>(null);
   let unpairOpen = $state(false);
   let rebootOpen = $state(false);
 
@@ -88,6 +90,34 @@
       appStore.toast(err instanceof ApiError ? err.message : String(err), 'error');
     } finally {
       busyLearn = false;
+    }
+  }
+
+  async function setWakePostTap(mode: 'none' | 'once' | 'triple') {
+    busyTapCfg = true;
+    try {
+      const res = await api.esp32SetWakeConfig(mode);
+      if (esp32) esp32 = { ...esp32, wake_post_tap: res.wake_post_tap };
+      appStore.toast(
+        `Post-wake A tap set to "${res.wake_post_tap}"${res.persisted ? ' (saved)' : ''}`,
+        'success'
+      );
+    } catch (err) {
+      appStore.toast(err instanceof ApiError ? err.message : String(err), 'error');
+    } finally {
+      busyTapCfg = false;
+    }
+  }
+
+  async function sendHidAction(action: 'a' | 'unlock' | 'home') {
+    busyHid = action;
+    try {
+      const res = await api.esp32HidAction(action);
+      appStore.toast(res.message, 'success');
+    } catch (err) {
+      appStore.toast(err instanceof ApiError ? err.message : String(err), 'error');
+    } finally {
+      busyHid = null;
     }
   }
 
@@ -205,6 +235,34 @@
         </div>
       </div>
 
+      <!-- Post-Wake Automatic A-Button Tap Policy -->
+      <div class="mt-4 rounded-lg border border-[var(--border)] bg-[var(--card)] p-3 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="font-medium text-[var(--fg)]">{appStore.t.devices.wakePostTapLabel}</div>
+            <p class="mt-0.5 text-[11px] text-[var(--fg-muted)]">{appStore.t.devices.wakePostTapHint}</p>
+          </div>
+          <div class="inline-flex rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
+            {#each ([
+              { id: 'none', label: appStore.t.devices.wakeTapNone },
+              { id: 'once', label: appStore.t.devices.wakeTapOnce },
+              { id: 'triple', label: appStore.t.devices.wakeTapTriple },
+            ] as const) as opt (opt.id)}
+              <button
+                type="button"
+                disabled={busyTapCfg}
+                onclick={() => setWakePostTap(opt.id)}
+                class="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors disabled:opacity-50 {(liveEsp32.wake_post_tap ?? 'once') === opt.id
+                  ? 'bg-sky-600 text-white'
+                  : 'text-[var(--fg-muted)] hover:text-[var(--fg)]'}"
+              >
+                {opt.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      </div>
+
       <!-- Wake Request State & HDMI Verification -->
       <div class="mt-4 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-3 text-xs">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -316,6 +374,35 @@
         <div>
           <div class="text-[var(--fg-muted)]">Nintendo Swap</div>
           <div class="mt-1 font-mono">{usb.nintendo_button_layout ? 'enabled' : 'passthrough'}</div>
+        </div>
+      </div>
+      <div class="mt-4 border-t border-[var(--border)] pt-3">
+        <div class="mb-2 text-[11px] text-[var(--fg-muted)]">{appStore.t.devices.hidQuickActions}</div>
+        <div class="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={busyHid === 'a'}
+            onclick={() => sendHidAction('a')}
+          >
+            {appStore.t.devices.hidTapA}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={busyHid === 'unlock'}
+            onclick={() => sendHidAction('unlock')}
+          >
+            {appStore.t.devices.hidUnlock}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={busyHid === 'home'}
+            onclick={() => sendHidAction('home')}
+          >
+            {appStore.t.devices.hidHome}
+          </Button>
         </div>
       </div>
     {/if}
