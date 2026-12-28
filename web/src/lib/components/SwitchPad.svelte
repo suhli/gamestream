@@ -205,6 +205,8 @@
   onMount(() => {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
     window.addEventListener('blur', releaseAll);
     document.addEventListener('visibilitychange', handleVisibilityChange);
   });
@@ -212,6 +214,8 @@
   onDestroy(() => {
     window.removeEventListener('keydown', handleKeyDown);
     window.removeEventListener('keyup', handleKeyUp);
+    window.removeEventListener('pointerup', handlePointerUp);
+    window.removeEventListener('pointercancel', handlePointerUp);
     window.removeEventListener('blur', releaseAll);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     if (flashTimer !== null) window.clearTimeout(flashTimer);

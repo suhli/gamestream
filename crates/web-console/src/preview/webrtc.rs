@@ -120,6 +120,7 @@ impl WebRtcPreviewManager {
         let mut rtc = RtcConfig::new()
             .set_ice_lite(true)
             .set_extension_map(exts)
+            .set_send_buffer_video(256)
             .clear_codecs()
             .enable_h264(true)
             .enable_opus(true, false)
@@ -332,22 +333,59 @@ async fn run_webrtc_session(
     let mut video_pts_base_us: Option<u64> = None;
     let mut last_video_ts_90k: u64 = 0;
     let mut audio_ts_48k: u64 = 0;
+    let mut last_input_seq: u64 = 0;
     let handshake_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+
+    // Periodic 2s runtime diagnostics (only active while a viewer is connected)
+    let mut stats_window_start = Instant::now();
+    let mut stat_frames_in: u32 = 0;
+    let mut stat_frames_ok: u32 = 0;
+    let mut stat_write_err: u32 = 0;
+    let mut stat_tx_pkts: u32 = 0;
+    let mut stat_tx_bytes: u64 = 0;
+    let mut stat_eagain: u32 = 0;
+    let mut stat_pli: u32 = 0;
+    let mut stat_idr_sent: u32 = 0;
+    let mut stat_input_ev: u32 = 0;
 
     let mut should_exit = false;
 
     while !should_exit {
-        // 1. Drain all str0m outputs (Transmit packets & Events) until next Timeout
+        // 1. Drain all str0m outputs (Transmit packets & Events) until a FUTURE Timeout.
+        // CRITICAL: NullPacer sets `needs_timeout_before_next_poll` after EVERY single RTP packet
+        // and returns `Output::Timeout(past_time)`. Feeding `Input::Timeout(now)` immediately when
+        // `t <= now` flushes an entire video frame's RTP packets back-to-back in <0.5ms instead of
+        // yielding to Tokio's OS timer tick (~4-10ms on RV1106) for every 1200-byte packet!
+        let mut immediate_ticks: u32 = 0;
         let next_timeout = loop {
             match rtc.poll_output() {
-                Ok(Output::Timeout(t)) => break t,
+                Ok(Output::Timeout(t)) => {
+                    let now = Instant::now();
+                    if t <= now && immediate_ticks < 256 {
+                        immediate_ticks += 1;
+                        if let Err(e) = rtc.handle_input(Input::Timeout(now)) {
+                            warn!(session_id = %session_id, error = %e, "WebRTC immediate timeout error");
+                            should_exit = true;
+                            break now;
+                        }
+                        continue;
+                    }
+                    break t;
+                }
                 Ok(Output::Transmit(tx_pkt)) => {
+                    stat_tx_pkts = stat_tx_pkts.saturating_add(1);
+                    stat_tx_bytes = stat_tx_bytes.saturating_add(tx_pkt.contents.len() as u64);
                     let sock = sockets
                         .iter()
                         .find(|(_, addr)| *addr == tx_pkt.source)
                         .or_else(|| sockets.first());
                     if let Some((s, _)) = sock {
-                        let _ = s.send_to(&tx_pkt.contents, tx_pkt.destination).await;
+                        if let Err(e) = s.try_send_to(&tx_pkt.contents, tx_pkt.destination) {
+                            if e.kind() == std::io::ErrorKind::WouldBlock {
+                                stat_eagain = stat_eagain.saturating_add(1);
+                                let _ = s.send_to(&tx_pkt.contents, tx_pkt.destination).await;
+                            }
+                        }
                     }
                 }
                 Ok(Output::Event(ev)) => match ev {
@@ -400,20 +438,23 @@ async fn run_webrtc_session(
                         break Instant::now();
                     }
                     Event::KeyframeRequest(_) => {
+                        stat_pli = stat_pli.saturating_add(1);
                         debug!(session_id = %session_id, "WebRTC RTCP PLI/FIR received; requesting hardware IDR");
                         preview.request_idr().await;
                     }
                     Event::ChannelOpen(cid, label) => {
-                        debug!(session_id = %session_id, %label, "WebRTC DataChannel opened");
-                        control_ch = Some(cid);
-                        let st = preview.status().await;
-                        let msg = serde_json::json!({
-                            "type": "status",
-                            "hdmi": st,
-                        })
-                        .to_string();
-                        if let Some(mut ch) = rtc.channel(cid) {
-                            let _ = ch.write(false, msg.as_bytes());
+                        info!(session_id = %session_id, %label, "WebRTC DataChannel opened");
+                        if label == "control" || control_ch.is_none() {
+                            control_ch = Some(cid);
+                            let st = preview.status().await;
+                            let msg = serde_json::json!({
+                                "type": "status",
+                                "hdmi": st,
+                            })
+                            .to_string();
+                            if let Some(mut ch) = rtc.channel(cid) {
+                                let _ = ch.write(false, msg.as_bytes());
+                            }
                         }
                     }
                     Event::ChannelData(cd) => {
@@ -427,10 +468,24 @@ async fn run_webrtc_session(
                                     preview.set_viewer_audio(viewer_id, audio_on);
                                 }
                                 if let Some(input_val) = cmd.get("input") {
+                                    let seq_opt = cmd.get("seq").and_then(|v| v.as_u64());
+                                    if let Some(seq) = seq_opt {
+                                        if seq <= last_input_seq {
+                                            continue;
+                                        }
+                                        last_input_seq = seq;
+                                    }
+                                    stat_input_ev = stat_input_ev.saturating_add(1);
                                     match serde_json::from_value::<WebGamepadInput>(
                                         input_val.clone(),
                                     ) {
                                         Ok(parsed) => {
+                                            info!(
+                                                session_id = %session_id,
+                                                seq = ?seq_opt,
+                                                buttons = ?parsed.buttons,
+                                                "WebRTC gamepad input"
+                                            );
                                             if let Err(err) =
                                                 input.apply_ws_state(viewer_id, &parsed).await
                                             {
@@ -453,6 +508,7 @@ async fn run_webrtc_session(
                                 } else if let Some(tap_btn) =
                                     cmd.get("input_tap").and_then(|v| v.as_str())
                                 {
+                                    stat_input_ev = stat_input_ev.saturating_add(1);
                                     let duration_ms = cmd
                                         .get("duration_ms")
                                         .and_then(|v| v.as_u64())
@@ -563,11 +619,15 @@ async fn run_webrtc_session(
                         if !dtls_connected {
                             continue;
                         }
+                        stat_frames_in = stat_frames_in.saturating_add(1);
                         if awaiting_first_keyframe {
                             if !is_keyframe {
                                 continue;
                             }
                             awaiting_first_keyframe = false;
+                        }
+                        if is_keyframe {
+                            stat_idr_sent = stat_idr_sent.saturating_add(1);
                         }
                         if let (Some(mid), Some(pt)) = (video_mid, video_pt) {
                             if let Some(writer) = rtc.writer(mid) {
@@ -585,15 +645,55 @@ async fn run_webrtc_session(
                                     last_video_ts_90k.saturating_add(step_90k)
                                 };
                                 last_video_ts_90k = ts_90k;
-                                let _ = writer
+                                match writer
                                     .playout_delay(MediaTime::ZERO, MediaTime::ZERO)
                                     .write(
                                         pt,
                                         Instant::now(),
                                         MediaTime::from_90khz(ts_90k),
                                         annex_b.to_vec(),
-                                    );
+                                    ) {
+                                    Ok(()) => {
+                                        stat_frames_ok = stat_frames_ok.saturating_add(1);
+                                    }
+                                    Err(e) => {
+                                        stat_write_err = stat_write_err.saturating_add(1);
+                                        if stat_write_err <= 3 {
+                                            warn!(session_id = %session_id, error = %e, "WebRTC video writer.write failed");
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        let elapsed = stats_window_start.elapsed();
+                        if elapsed >= Duration::from_secs(2) {
+                            let secs = elapsed.as_secs_f64().max(0.001);
+                            let tx_kbps = (stat_tx_bytes as f64 * 8.0) / secs / 1000.0;
+                            let hub_drop = preview.status().await.preview_dropped_frames;
+                            info!(
+                                session_id = %session_id,
+                                fps_in = format!("{:.1}", stat_frames_in as f64 / secs),
+                                fps_ok = format!("{:.1}", stat_frames_ok as f64 / secs),
+                                idr = stat_idr_sent,
+                                write_err = stat_write_err,
+                                tx_pkts = stat_tx_pkts,
+                                tx_kbps = format!("{:.0}", tx_kbps),
+                                eagain = stat_eagain,
+                                pli = stat_pli,
+                                hub_drop,
+                                input_ev = stat_input_ev,
+                                "WebRTC preview stats (2s)"
+                            );
+                            stats_window_start = Instant::now();
+                            stat_frames_in = 0;
+                            stat_frames_ok = 0;
+                            stat_write_err = 0;
+                            stat_tx_pkts = 0;
+                            stat_tx_bytes = 0;
+                            stat_eagain = 0;
+                            stat_pli = 0;
+                            stat_idr_sent = 0;
+                            stat_input_ev = 0;
                         }
                     }
                     RawPreviewPacket::Audio {

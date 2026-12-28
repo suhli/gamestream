@@ -20,6 +20,10 @@ use input_core::{GamepadButtons, GamepadState};
 use serde::Deserialize;
 use tracing::{debug, warn};
 
+/// Keep streaming 125 Hz NEUTRAL USB HID reports briefly after a button release so Switch / Switch 2
+/// always observes clean release frames before the HID writer sleeps at 0% idle CPU.
+const NEUTRAL_COOLDOWN_MS: u64 = 150;
+
 /// Maximum allowed number of simultaneous buttons in one Web input packet.
 const MAX_WEB_BUTTONS: usize = 18;
 
@@ -68,9 +72,9 @@ impl WebInputController {
         self.server_state.sessions.lock().await.active().is_some()
     }
 
-    /// Apply a live gamepad state update from an authenticated HDMI Preview WebSocket viewer.
+    /// Apply a live gamepad state update from an authenticated HDMI Preview WebSocket/WebRTC viewer.
     pub async fn apply_ws_state(
-        &self,
+        self: &Arc<Self>,
         viewer_id: u64,
         input: &WebGamepadInput,
     ) -> Result<(), String> {
@@ -82,7 +86,7 @@ impl WebInputController {
         let state = switch_input_to_gamepad(input, swap)?;
         let is_holding = !state.is_neutral();
 
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut guard) = self.owner.lock() {
             if is_holding {
                 guard.owner_viewer = Some(viewer_id);
@@ -94,15 +98,38 @@ impl WebInputController {
         }
 
         let sink = self.server_state.backend_factory.input_sink();
-        sink.update_gamepad(&state)
-            .map_err(|e| format!("HID input failed: {e}"))?;
+        if is_holding {
+            sink.update_gamepad(&state)
+                .map_err(|e| format!("HID input failed: {e}"))?;
+        } else {
+            // Stream 125Hz NEUTRAL frames briefly before entering 0% CPU idle so Switch never misses release.
+            sink.update_gamepad(&GamepadState::neutral(0, true))
+                .map_err(|e| format!("HID neutral release failed: {e}"))?;
+            self.schedule_idle_disconnect(gen);
+        }
         debug!(viewer_id, %state, "applied Web preview gamepad state");
         Ok(())
     }
 
+    fn schedule_idle_disconnect(self: &Arc<Self>, gen: u64) {
+        let ctrl = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(NEUTRAL_COOLDOWN_MS)).await;
+            if ctrl.generation.load(Ordering::Acquire) == gen && !ctrl.is_gamestream_active().await
+            {
+                let sink = ctrl.server_state.backend_factory.input_sink();
+                let _ = sink.update_gamepad(&GamepadState::neutral(0, false));
+            }
+        });
+    }
+
     /// Perform a bounded single-button tap (or `"unlock"` 3x A sequence).
     /// Safe against concurrent newer inputs via generation guard.
-    pub async fn tap_button(&self, button: &str, duration_ms: u64) -> Result<String, String> {
+    pub async fn tap_button(
+        self: &Arc<Self>,
+        button: &str,
+        duration_ms: u64,
+    ) -> Result<String, String> {
         if self.is_gamestream_active().await {
             return Err("Moonlight/GameStream session is active; Web input is locked".into());
         }
@@ -131,7 +158,10 @@ impl WebInputController {
                 if self.generation.load(Ordering::Acquire) == gen
                     && !self.is_gamestream_active().await
                 {
-                    let _ = sink.update_gamepad(&GamepadState::neutral(0, false));
+                    let _ = sink.update_gamepad(&GamepadState::neutral(0, true));
+                    if i == 2 {
+                        self.schedule_idle_disconnect(gen);
+                    }
                 }
                 if i < 2 {
                     tokio::time::sleep(Duration::from_millis(160)).await;
@@ -155,15 +185,17 @@ impl WebInputController {
         tokio::time::sleep(Duration::from_millis(hold_ms)).await;
 
         if self.generation.load(Ordering::Acquire) == gen && !self.is_gamestream_active().await {
-            if let Err(e) = sink.update_gamepad(&GamepadState::neutral(0, false)) {
+            if let Err(e) = sink.update_gamepad(&GamepadState::neutral(0, true)) {
                 warn!(error = %e, "HID button release failed");
+            } else {
+                self.schedule_idle_disconnect(gen);
             }
         }
         Ok(format!("Sent button `{norm}`"))
     }
 
-    /// Release any buttons held by `viewer_id` (async path on clean WS close).
-    pub async fn release_for_viewer(&self, viewer_id: u64) {
+    /// Release any buttons held by `viewer_id` (async path on clean WS/WebRTC close).
+    pub async fn release_for_viewer(self: &Arc<Self>, viewer_id: u64) {
         let should_release = match self.owner.lock() {
             Ok(mut guard) => {
                 if guard.owner_viewer == Some(viewer_id) {
@@ -183,9 +215,10 @@ impl WebInputController {
         if self.is_gamestream_active().await {
             return;
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let sink = self.server_state.backend_factory.input_sink();
-        let _ = sink.update_gamepad(&GamepadState::neutral(0, false));
+        let _ = sink.update_gamepad(&GamepadState::neutral(0, true));
+        self.schedule_idle_disconnect(gen);
         debug!(viewer_id, "released held Web preview gamepad buttons");
     }
 

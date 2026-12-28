@@ -58,6 +58,9 @@
   let ws: WebSocket | null = null;
   let pc: RTCPeerConnection | null = null;
   let dc: RTCDataChannel | null = null;
+  let inputDc: RTCDataChannel | null = null;
+  let inputSeq = 0;
+  let releaseBurstTimers: number[] = [];
   let webrtcSessionId: string | null = null;
   let webrtcFallbackTimer: number | null = null;
   let lastWebRtcBytes = 0;
@@ -116,11 +119,38 @@
     }
   }
 
+  function clearReleaseBursts() {
+    for (const id of releaseBurstTimers) {
+      window.clearTimeout(id);
+    }
+    releaseBurstTimers = [];
+  }
+
   function teardownWebRtc(useKeepalive = false) {
     dcConnected = false;
+    clearReleaseBursts();
     if (webrtcFallbackTimer !== null) {
       window.clearTimeout(webrtcFallbackTimer);
       webrtcFallbackTimer = null;
+    }
+    if (inputDc) {
+      const ch = inputDc;
+      inputDc = null;
+      ch.onopen = null;
+      ch.onclose = null;
+      ch.onerror = null;
+      if (ch.readyState === 'open') {
+        try {
+          ch.send(JSON.stringify({ input: { buttons: [] }, seq: ++inputSeq }));
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
     }
     if (dc) {
       const channel = dc;
@@ -364,6 +394,20 @@
 
     const channel = conn.createDataChannel('control', { ordered: true });
     dc = channel;
+    // Unreliable/unordered UDP DataChannel for real-time gamepad input:
+    // avoids 1000ms SCTP RTO stalls when a release packet drops over Tailscale/Wi-Fi.
+    const fastInput = conn.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+    inputDc = fastInput;
+    inputSeq = 0;
+    fastInput.onopen = () => {
+      if (disposed || !active || inputDc !== fastInput) return;
+      dcConnected = true;
+    };
+    fastInput.onclose = () => {
+      if (inputDc === fastInput && (!dc || dc.readyState !== 'open')) {
+        dcConnected = false;
+      }
+    };
 
     conn.addTransceiver('video', { direction: 'recvonly' });
     conn.addTransceiver('audio', { direction: 'recvonly' });
@@ -372,6 +416,16 @@
 
     conn.ontrack = (ev) => {
       if (disposed || !active || pc !== conn) return;
+      const recv = ev.receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number | null;
+      };
+      try {
+        if ('jitterBufferTarget' in recv) recv.jitterBufferTarget = 0;
+        if ('playoutDelayHint' in recv) recv.playoutDelayHint = 0;
+      } catch {
+        // ignore browser-specific constraints
+      }
       remoteStream.addTrack(ev.track);
       if (videoEl && videoEl.srcObject !== remoteStream) {
         videoEl.srcObject = remoteStream;
@@ -861,8 +915,35 @@
 
   function handlePadStateChange(buttons: SwitchButton[]) {
     if (inputLockedByStream) return;
+    clearReleaseBursts();
+    if (inputDc && inputDc.readyState === 'open') {
+      const seq = ++inputSeq;
+      const payload = JSON.stringify({ input: { buttons }, seq });
+      try {
+        inputDc.send(payload);
+      } catch {
+        // ignore
+      }
+      if (buttons.length === 0) {
+        // Redundant neutral releases eliminate any chance of a lost UDP release causing Switch auto-repeat
+        for (const delayMs of [25, 60]) {
+          const tid = window.setTimeout(() => {
+            if (inputDc && inputDc.readyState === 'open' && inputSeq === seq) {
+              try {
+                inputDc.send(payload);
+              } catch {
+                // ignore
+              }
+            }
+          }, delayMs);
+          releaseBurstTimers.push(tid);
+        }
+      }
+      return;
+    }
     if (dc && dc.readyState === 'open') {
-      dc.send(JSON.stringify({ input: { buttons } }));
+      const seq = ++inputSeq;
+      dc.send(JSON.stringify({ input: { buttons }, seq }));
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
