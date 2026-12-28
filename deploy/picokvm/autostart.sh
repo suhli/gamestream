@@ -9,6 +9,9 @@
 # - Waits for vendor kvm_app to initialize /sys/kernel/config/usb_gadget/kvm/UDC (0.2s poll),
 #   then IMMEDIATELY switches OTG to Switch HID gamepad (`usb-gamepad.sh enable`) to stop the
 #   125 Hz Switch 2 Dock uevent storm within ~1s of boot before udevd can consume RAM.
+# - Starts configured tailscaled early (right before the 2s takeover safety wait) so WireGuard /
+#   control-plane bring-up overlaps with takeover, post-wake tap, and DHCP; starts any Tailscale-only
+#   management proxy late once tailscale0 is ready.
 # - Gracefully hands off video & /dev/watchdog via takeover.sh (NEVER SIGKILL).
 # - Waits for eth0 DHCP IPv4 before launching streamd so mDNS/RTSP advertise the LAN IP.
 #
@@ -51,7 +54,11 @@ ensure_runtime_dir() {
 }
 
 log() {
-    printf '%s [autostart] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
+    _log_up=""
+    if [ -r /proc/uptime ]; then
+        IFS=' ' read -r _log_up _log_rest < /proc/uptime 2>/dev/null || true
+    fi
+    printf '%s [up=%ss] [autostart] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${_log_up:-?}" "$*"
 }
 
 has_lan_ipv4() {
@@ -64,7 +71,31 @@ has_lan_ipv4() {
     return 1
 }
 
-start_tailscale_if_configured() {
+is_valid_tailscale_ipv4() {
+    case "$1" in
+        ''|.*|*.|*..*|0.*|127.*|*[!0-9.]*|[0-9]*.[0-9]*.[0-9]*.[0-9]*.*) return 1 ;;
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+tailscale_iface_ipv4() {
+    [ -d /sys/class/net/tailscale0 ] || return 1
+    _ts_ip=""
+    if command -v ip >/dev/null 2>&1; then
+        _ts_ip="$(ip -4 addr show dev tailscale0 2>/dev/null | awk '$1 == "inet" { split($2, a, "/"); print a[1]; exit }' || true)"
+    fi
+    if [ -z "$_ts_ip" ] && command -v ifconfig >/dev/null 2>&1; then
+        _ts_ip="$(ifconfig tailscale0 2>/dev/null | awk '/[ \t]inet addr:/ { sub(/^.*inet addr:/, ""); print $1; exit } $1 == "inet" { print $2; exit }' || true)"
+    fi
+    if is_valid_tailscale_ipv4 "$_ts_ip"; then
+        printf '%s\n' "$_ts_ip"
+        return 0
+    fi
+    return 1
+}
+
+start_tailscaled_if_configured() {
     ts_state="/userdata/tailscale/tailscaled.state"
     ts_sock="/run/tailscale/tailscaled.sock"
     ts_log="/run/tailscale/tailscaled.log"
@@ -72,33 +103,58 @@ start_tailscale_if_configured() {
     if [ ! -x /usr/bin/tailscaled ] || [ ! -s "$ts_state" ]; then
         return 0
     fi
-    if pidof tailscaled >/dev/null 2>&1; then
-        log "tailscaled already running (PID $(pidof tailscaled))."
-    else
-        mkdir -p /run/tailscale
-        log "Starting tailscaled (state=${ts_state}, GOMEMLIMIT=32MiB)..."
-        GOGC=20 GOMEMLIMIT=32MiB nohup /usr/bin/tailscaled \
-            --state="$ts_state" \
-            --socket="$ts_sock" \
-            --port=41641 \
-            >"$ts_log" 2>&1 </dev/null &
+    ts_pids="$(pidof tailscaled 2>/dev/null || true)"
+    if [ -n "$ts_pids" ]; then
+        log "tailscaled already running (PID ${ts_pids})."
+        return 0
+    fi
+    if ! mkdir -p /run/tailscale 2>/dev/null; then
+        log "WARNING: Failed to create /run/tailscale; skipping tailscaled startup."
+        return 0
+    fi
+    log "Starting tailscaled (state=${ts_state}, GOMEMLIMIT=32MiB)..."
+    GOGC=20 GOMEMLIMIT=32MiB nohup /usr/bin/tailscaled \
+        --state="$ts_state" \
+        --socket="$ts_sock" \
+        --port=41641 \
+        >"$ts_log" 2>&1 </dev/null &
+}
+
+start_tailscale_mgmt_proxy_if_configured() {
+    ts_state="/userdata/tailscale/tailscaled.state"
+    ts_sock="/run/tailscale/tailscaled.sock"
+
+    if [ ! -x /usr/bin/tailscaled ] || [ ! -s "$ts_state" ]; then
+        return 0
     fi
 
     # If management_port is enabled on loopback, expose it strictly on the tailscale0 IPv4
     # as well (never on LAN eth0) once tailscale0 comes up.
     mgmt_port="$(awk -F= '/^[[:space:]]*management_port[[:space:]]*=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "${SCRIPT_DIR}/streamd.toml" 2>/dev/null || true)"
     if [ -n "$mgmt_port" ] && [ "$mgmt_port" -gt 0 ] 2>/dev/null && command -v socat >/dev/null 2>&1; then
+        has_iface_tool=0
+        if command -v ip >/dev/null 2>&1 || command -v ifconfig >/dev/null 2>&1; then
+            has_iface_tool=1
+        fi
         (
             proxy_pid_file="${RUNTIME_DIR}/ts-mgmt-proxy.pid"
             k=0
             ts_ip=""
             while [ "$k" -lt 40 ]; do
-                ts_ip="$(/usr/bin/tailscale --socket="$ts_sock" ip -4 2>/dev/null | head -n 1 || true)"
-                [ -n "$ts_ip" ] && break
+                if [ -d /sys/class/net/tailscale0 ]; then
+                    ts_ip="$(tailscale_iface_ipv4 || true)"
+                    if [ -z "$ts_ip" ] && [ "$has_iface_tool" -eq 0 ] && [ -S "$ts_sock" ] && [ -x /usr/bin/tailscale ]; then
+                        ts_ip="$(/usr/bin/tailscale --socket="$ts_sock" ip -4 2>/dev/null | head -n 1 || true)"
+                    fi
+                    if is_valid_tailscale_ipv4 "$ts_ip"; then
+                        break
+                    fi
+                    ts_ip=""
+                fi
                 sleep 0.5
                 k=$((k + 1))
             done
-            if [ -n "$ts_ip" ]; then
+            if is_valid_tailscale_ipv4 "$ts_ip"; then
                 if [ -f "$proxy_pid_file" ]; then
                     old_pid="$(cat "$proxy_pid_file" 2>/dev/null || true)"
                     [ -n "$old_pid" ] && kill "$old_pid" 2>/dev/null || true
@@ -150,6 +206,10 @@ do_boot() {
         log "WARNING: Vendor USB gadget did not appear within 30s; proceeding to takeover."
     fi
 
+    # 1b. If Tailscale/Headscale state exists, start tailscaled asynchronously right before the
+    #     2s safety wait so daemon/network startup overlaps with takeover, post-wake tap, and DHCP.
+    start_tailscaled_if_configured
+
     # 2. Give kvm_app ~2s to finish initializing its SIGTERM handler & children before graceful takeover.
     sleep 2
     if [ -x "${SCRIPT_DIR}/takeover.sh" ]; then
@@ -158,6 +218,7 @@ do_boot() {
             log "ERROR: takeover.sh failed; aborting streamd startup to preserve board safety."
             exit 1
         fi
+        log "takeover.sh completed."
     else
         log "ERROR: ${SCRIPT_DIR}/takeover.sh missing or not executable."
         exit 1
@@ -238,8 +299,8 @@ do_boot() {
         log "WARNING: eth0 has no IPv4 yet after 25s; starting streamd anyway (bound to 0.0.0.0)."
     fi
 
-    # 3b. If Tailscale/Headscale state exists in /userdata/tailscale, launch tailscaled asynchronously.
-    start_tailscale_if_configured
+    # 3b. Late-stage Tailscale-only management proxy (avoid early CLI polling on single-core RV1106).
+    start_tailscale_mgmt_proxy_if_configured
 
     # 4. Re-assert Switch HID gadget (idempotent) and launch streamd.
     if [ -x "${SCRIPT_DIR}/start.sh" ]; then
