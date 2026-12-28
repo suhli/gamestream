@@ -651,9 +651,18 @@ impl Esp32Manager {
                             }
                             tokio::time::sleep(Duration::from_millis(1200)).await;
                             for i in 0..tap_count {
-                                if let Err(e) = mgr.send_hid_action("a").await {
-                                    warn!(tap = i + 1, error = %e, "in-process post-wake A tap failed");
-                                    break;
+                                match mgr.send_hid_action("a").await {
+                                    Ok(_) => {
+                                        info!(
+                                            tap = i + 1,
+                                            total = tap_count,
+                                            "in-process post-wake USB HID A tap succeeded"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!(tap = i + 1, error = %e, "in-process post-wake A tap failed");
+                                        break;
+                                    }
                                 }
                                 if i + 1 < tap_count {
                                     tokio::time::sleep(Duration::from_millis(250)).await;
