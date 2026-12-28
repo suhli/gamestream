@@ -281,11 +281,15 @@ impl MetricsCollector {
     }
 
     pub fn remove_watcher(&self) {
-        let _ = self
-            .active_watchers
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1))
-            });
+        let mut cur = self.active_watchers.load(Ordering::Relaxed);
+        while let Err(next) = self.active_watchers.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = next;
+        }
     }
 
     pub fn watcher_count(&self) -> usize {

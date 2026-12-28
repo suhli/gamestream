@@ -868,7 +868,7 @@ fn hid_writer_loop(
                 // Linux f_hid only queues 1 in-flight USB IN packet (`write_pending`).
                 // Retry after 1ms (or 15ms if host appears asleep) — NEVER drop the report!
                 consecutive_wouldblock = consecutive_wouldblock.saturating_add(1);
-                if consecutive_wouldblock == 50 || consecutive_wouldblock % 500 == 0 {
+                if consecutive_wouldblock == 50 || consecutive_wouldblock.is_multiple_of(500) {
                     warn!(
                         device = %device_path,
                         retries = consecutive_wouldblock,
@@ -890,7 +890,7 @@ fn hid_writer_loop(
                 if is_disconnect_err(&e) {
                     file = None;
                 }
-                if consecutive_errors == 1 || consecutive_errors % 100 == 0 {
+                if consecutive_errors == 1 || consecutive_errors.is_multiple_of(100) {
                     warn!(
                         device = %device_path,
                         count = consecutive_errors,
@@ -1592,7 +1592,7 @@ mod tests {
         }
         let bytes = std::fs::read(&path).unwrap();
         let _ = std::fs::remove_file(&path);
-        assert!(bytes.len() >= 24 && bytes.len() % 8 == 0);
+        assert!(bytes.len() >= 24 && bytes.len().is_multiple_of(8));
         // First report is NEUTRAL, last report (from Drop) is NEUTRAL, and 0x04 button press was written
         assert_eq!(&bytes[0..8], &SwitchHidReport::NEUTRAL.0);
         assert_eq!(&bytes[bytes.len() - 8..], &SwitchHidReport::NEUTRAL.0);

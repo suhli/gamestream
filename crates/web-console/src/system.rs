@@ -492,7 +492,7 @@ fn read_udc_sysfs() -> (Option<String>, String, Option<String>) {
     #[cfg(target_os = "linux")]
     {
         if let Ok(entries) = fs::read_dir("/sys/class/udc") {
-            for entry in entries.flatten() {
+            if let Some(entry) = entries.flatten().next() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 let state = fs::read_to_string(entry.path().join("state"))
                     .map(|s| s.trim().to_string())
