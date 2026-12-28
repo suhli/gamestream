@@ -84,6 +84,7 @@ port = 8080
 allowed_cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
 tls_enabled = false
 wake_post_tap = "once"
+wake_claim_extra_tap = true
 
 [test_faults]
 loss_rate = 0.0

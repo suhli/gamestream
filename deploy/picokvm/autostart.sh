@@ -251,9 +251,17 @@ do_boot() {
                     boot_a_taps=1
                     log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=1 to streamd."
                     ;;
+                2|once+claim)
+                    boot_a_taps=2
+                    log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=2 (claim + 1x A) to streamd."
+                    ;;
                 3|triple|unlock)
                     boot_a_taps=3
                     log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=3 to streamd."
+                    ;;
+                4|triple+claim)
+                    boot_a_taps=4
+                    log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=4 (claim + 3x A) to streamd."
                     ;;
                 *)
                     boot_a_taps=0

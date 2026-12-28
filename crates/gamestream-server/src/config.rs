@@ -111,6 +111,9 @@ pub struct WebConsoleSettings {
     pub scripts_dir: PathBuf,
     /// Post-BLE-wake USB HID A-button tap behavior: `"none"`, `"once"` (default), or `"triple"` (unlock).
     pub wake_post_tap: String,
+    /// When true (default), add 1 preliminary A press on fresh USB controller connection after wake
+    /// so Switch / Switch 2 can claim/register the newly enumerated 1P controller before the action tap(s).
+    pub wake_claim_extra_tap: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +227,7 @@ impl Default for WebConsoleSettings {
             tailscale_state: PathBuf::from("/userdata/tailscale/tailscaled.state"),
             scripts_dir: PathBuf::from("."),
             wake_post_tap: "once".to_string(),
+            wake_claim_extra_tap: true,
         }
     }
 }

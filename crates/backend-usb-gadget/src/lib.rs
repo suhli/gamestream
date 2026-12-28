@@ -60,21 +60,35 @@ impl Default for UsbGadgetConfig {
     }
 }
 
-/// Validated one-shot post-BLE-wake physical Switch A tap count.
+/// Validated one-shot post-BLE-wake physical Switch A tap sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootATapCount {
+    /// Single action tap (1 total).
     Once,
+    /// Preliminary 1P controller-claim tap + settle gap + single action tap (2 total).
+    OnceWithClaim,
+    /// Triple unlock taps (3 total).
     Triple,
+    /// Preliminary 1P controller-claim tap + settle gap + triple unlock taps (4 total).
+    TripleWithClaim,
 }
 
 impl BootATapCount {
-    /// Returns the numeric tap count (`1` or `3`).
+    /// Returns the total number of physical Switch A presses (`1`, `2`, `3`, or `4`).
     #[inline]
     pub const fn count(self) -> u8 {
         match self {
             Self::Once => 1,
+            Self::OnceWithClaim => 2,
             Self::Triple => 3,
+            Self::TripleWithClaim => 4,
         }
+    }
+
+    /// Whether the first tap is a preliminary controller-claim press followed by a settle gap.
+    #[inline]
+    pub const fn has_claim_tap(self) -> bool {
+        matches!(self, Self::OnceWithClaim | Self::TripleWithClaim)
     }
 }
 
@@ -209,6 +223,8 @@ const POST_WAKE_WARMUP: Duration = Duration::from_millis(1000);
 #[cfg(any(test, all(target_os = "linux", feature = "linux-gadget")))]
 const POST_WAKE_HOLD: Duration = Duration::from_millis(180);
 #[cfg(any(test, all(target_os = "linux", feature = "linux-gadget")))]
+const POST_WAKE_CLAIM_GAP: Duration = Duration::from_millis(600);
+#[cfg(any(test, all(target_os = "linux", feature = "linux-gadget")))]
 const POST_WAKE_GAP: Duration = Duration::from_millis(250);
 #[cfg(any(test, all(target_os = "linux", feature = "linux-gadget")))]
 const POST_WAKE_COOLDOWN: Duration = Duration::from_millis(500);
@@ -238,6 +254,7 @@ struct PostWakeSequence {
     total_taps: u8,
     remaining_taps: u8,
     pressed_taps: u8,
+    claim_tap_pending: bool,
     phase: PostWakePhase,
     deadline: Instant,
     last_ok_at: Option<Instant>,
@@ -251,6 +268,7 @@ impl PostWakeSequence {
             total_taps: taps.count(),
             remaining_taps: taps.count(),
             pressed_taps: 0,
+            claim_tap_pending: taps.has_claim_tap(),
             phase: PostWakePhase::Neutral {
                 since: None,
                 duration: POST_WAKE_WARMUP,
@@ -287,13 +305,24 @@ impl PostWakeSequence {
         } else {
             self.remaining_taps = self.remaining_taps.saturating_sub(1);
         }
+        let gap_duration = if has_more {
+            if self.claim_tap_pending {
+                self.claim_tap_pending = false;
+                info!(
+                    total = self.total_taps,
+                    claim_gap_ms = POST_WAKE_CLAIM_GAP.as_millis() as u64,
+                    "post-BLE-wake preliminary controller-claim tap done; settling before action tap(s)"
+                );
+                POST_WAKE_CLAIM_GAP
+            } else {
+                POST_WAKE_GAP
+            }
+        } else {
+            POST_WAKE_COOLDOWN
+        };
         self.phase = PostWakePhase::Neutral {
             since: None,
-            duration: if has_more {
-                POST_WAKE_GAP
-            } else {
-                POST_WAKE_COOLDOWN
-            },
+            duration: gap_duration,
             next_press: has_more,
         };
     }
@@ -1283,6 +1312,37 @@ mod tests {
         assert!(triple_reports
             .iter()
             .all(|r| *r == SwitchHidReport::NEUTRAL || *r == SwitchHidReport::PHYSICAL_SWITCH_A));
+
+        // Fresh-connect controller-claim extra tap: OnceWithClaim = 2 taps with >= 600ms claim gap
+        let once_claim = run_sequence_8ms(BootATapCount::OnceWithClaim);
+        let once_claim_reports: Vec<_> = once_claim.iter().map(|(_, r)| *r).collect();
+        assert_eq!(count_a_edges(&once_claim_reports), (2, 2));
+        let tap1_start = once_claim
+            .iter()
+            .find(|(_, r)| *r == SwitchHidReport::PHYSICAL_SWITCH_A)
+            .unwrap()
+            .0;
+        let tap1_end = once_claim
+            .iter()
+            .find(|(t, r)| *t > tap1_start && *r == SwitchHidReport::NEUTRAL)
+            .unwrap()
+            .0;
+        let tap2_start = once_claim
+            .iter()
+            .find(|(t, r)| *t > tap1_end && *r == SwitchHidReport::PHYSICAL_SWITCH_A)
+            .unwrap()
+            .0;
+        assert!(
+            tap2_start - tap1_end >= POST_WAKE_CLAIM_GAP,
+            "expected >= {:?} claim settle gap, got {:?}",
+            POST_WAKE_CLAIM_GAP,
+            tap2_start - tap1_end
+        );
+
+        // TripleWithClaim = 1 claim + 3 unlock = 4 taps
+        let triple_claim = run_sequence_8ms(BootATapCount::TripleWithClaim);
+        let triple_claim_reports: Vec<_> = triple_claim.iter().map(|(_, r)| *r).collect();
+        assert_eq!(count_a_edges(&triple_claim_reports), (4, 4));
     }
 
     #[test]

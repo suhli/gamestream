@@ -115,10 +115,16 @@ pub struct EditableConfigDto {
     pub web_console_allowed_interfaces: Vec<String>,
     #[serde(default = "default_wake_post_tap")]
     pub wake_post_tap: String,
+    #[serde(default = "default_wake_claim_extra_tap")]
+    pub wake_claim_extra_tap: bool,
 }
 
 fn default_wake_post_tap() -> String {
     "once".to_string()
+}
+
+fn default_wake_claim_extra_tap() -> bool {
+    true
 }
 
 impl EditableConfigDto {
@@ -150,6 +156,7 @@ impl EditableConfigDto {
             web_console_allowed_cidrs: cfg.web_console.allowed_cidrs.clone(),
             web_console_allowed_interfaces: cfg.web_console.allowed_interfaces.clone(),
             wake_post_tap: cfg.web_console.wake_post_tap.clone(),
+            wake_claim_extra_tap: cfg.web_console.wake_claim_extra_tap,
         }
     }
 
@@ -233,6 +240,7 @@ impl EditableConfigDto {
         next.web_console.allowed_cidrs = self.web_console_allowed_cidrs.clone();
         next.web_console.allowed_interfaces = self.web_console_allowed_interfaces.clone();
         next.web_console.wake_post_tap = canonical_tap.to_string();
+        next.web_console.wake_claim_extra_tap = self.wake_claim_extra_tap;
 
         // Validate effective ports and check for any TCP/UDP conflict before writing
         next.resolve_effective_ports()?;

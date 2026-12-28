@@ -96,10 +96,38 @@
   async function setWakePostTap(mode: 'none' | 'once' | 'triple') {
     busyTapCfg = true;
     try {
-      const res = await api.esp32SetWakeConfig(mode);
-      if (esp32) esp32 = { ...esp32, wake_post_tap: res.wake_post_tap };
+      const res = await api.esp32SetWakeConfig({ wake_post_tap: mode });
+      if (esp32) {
+        esp32 = {
+          ...esp32,
+          wake_post_tap: res.wake_post_tap,
+          wake_claim_extra_tap: res.wake_claim_extra_tap,
+        };
+      }
       appStore.toast(
         `Post-wake A tap set to "${res.wake_post_tap}"${res.persisted ? ' (saved)' : ''}`,
+        'success'
+      );
+    } catch (err) {
+      appStore.toast(err instanceof ApiError ? err.message : String(err), 'error');
+    } finally {
+      busyTapCfg = false;
+    }
+  }
+
+  async function setWakeClaimExtraTap(enabled: boolean) {
+    busyTapCfg = true;
+    try {
+      const res = await api.esp32SetWakeConfig({ wake_claim_extra_tap: enabled });
+      if (esp32) {
+        esp32 = {
+          ...esp32,
+          wake_post_tap: res.wake_post_tap,
+          wake_claim_extra_tap: res.wake_claim_extra_tap,
+        };
+      }
+      appStore.toast(
+        `Fresh-connect +1 claim tap ${res.wake_claim_extra_tap ? 'enabled' : 'disabled'}${res.persisted ? ' (saved)' : ''}`,
         'success'
       );
     } catch (err) {
@@ -261,6 +289,24 @@
             {/each}
           </div>
         </div>
+
+        <label
+          class="mt-3 flex items-start gap-2.5 border-t border-[var(--border)] pt-2.5 cursor-pointer {(liveEsp32.wake_post_tap ?? 'once') === 'none'
+            ? 'opacity-50'
+            : ''}"
+        >
+          <input
+            type="checkbox"
+            class="mt-0.5"
+            disabled={busyTapCfg || (liveEsp32.wake_post_tap ?? 'once') === 'none'}
+            checked={liveEsp32.wake_claim_extra_tap ?? true}
+            onchange={(e) => setWakeClaimExtraTap((e.currentTarget as HTMLInputElement).checked)}
+          />
+          <div>
+            <div class="font-medium text-[var(--fg)]">{appStore.t.devices.wakeClaimExtraLabel}</div>
+            <p class="mt-0.5 text-[11px] text-[var(--fg-muted)]">{appStore.t.devices.wakeClaimExtraHint}</p>
+          </div>
+        </label>
       </div>
 
       <!-- Wake Request State & HDMI Verification -->

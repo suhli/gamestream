@@ -330,6 +330,14 @@
             <input type="checkbox" bind:checked={cfg.nintendo_button_layout} disabled={!cfgWritable} />
             <span>Swap A/B &amp; X/Y (Xbox client)</span>
           </label>
+          <label class="inline-flex items-center gap-2">
+            <input
+              type="checkbox"
+              bind:checked={cfg.wake_claim_extra_tap}
+              disabled={!cfgWritable || cfg.wake_post_tap === 'none'}
+            />
+            <span>{appStore.t.devices.wakeClaimExtraLabel}</span>
+          </label>
         </div>
 
         {#if cfg.encrypt_video}

@@ -109,3 +109,5 @@ tailscale_state = "/userdata/tailscale/tailscaled.state"
 scripts_dir = "/userdata/gamestream"
 # Post-BLE-wake USB HID A-button tap: "none", "once" (default), or "triple" (unlock lock screen)
 wake_post_tap = "once"
+# Add 1 extra preliminary A tap on fresh USB connect so Switch / Switch 2 claims 1P controller first
+wake_claim_extra_tap = true

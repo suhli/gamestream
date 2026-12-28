@@ -659,28 +659,44 @@ async fn handle_esp32_pair(req: &HttpRequest, ctx: &ConsoleContext) -> HttpRespo
 }
 
 async fn handle_esp32_wake_config(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
-    let mode = serde_json::from_slice::<serde_json::Value>(&req.body)
-        .ok()
-        .and_then(|v| {
-            v.get("wake_post_tap")
-                .and_then(|m| m.as_str())
-                .map(|s| s.to_string())
-        });
-    let Some(mode) = mode else {
+    let parsed = serde_json::from_slice::<serde_json::Value>(&req.body).ok();
+    let mode_opt = parsed.as_ref().and_then(|v| {
+        v.get("wake_post_tap")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string())
+    });
+    let claim_opt = parsed
+        .as_ref()
+        .and_then(|v| v.get("wake_claim_extra_tap").and_then(|b| b.as_bool()));
+
+    if mode_opt.is_none() && claim_opt.is_none() {
         return HttpResponse::error_json(
             400,
             "missing_field",
-            "Expected wake_post_tap: \"none\" | \"once\" | \"triple\"",
+            "Expected wake_post_tap (\"none\"|\"once\"|\"triple\") and/or wake_claim_extra_tap (bool)",
         );
+    }
+
+    let canonical = if let Some(mode) = mode_opt {
+        match ctx.esp32.set_wake_post_tap(&mode).await {
+            Ok(c) => c,
+            Err(e) => return HttpResponse::error_json(400, "invalid_wake_post_tap", e),
+        }
+    } else {
+        ctx.esp32.wake_post_tap()
     };
-    let canonical = match ctx.esp32.set_wake_post_tap(&mode).await {
-        Ok(c) => c,
-        Err(e) => return HttpResponse::error_json(400, "invalid_wake_post_tap", e),
+
+    let claim_enabled = if let Some(claim) = claim_opt {
+        ctx.esp32.set_wake_claim_extra_tap(claim).await
+    } else {
+        ctx.esp32.wake_claim_extra_tap()
     };
+
     let mut persisted = false;
     if ctx.system.config_path().is_some() {
         let mut dto = ctx.system.read_editable_config();
         dto.wake_post_tap = canonical.to_string();
+        dto.wake_claim_extra_tap = claim_enabled;
         if ctx.system.save_editable_config(&dto).is_ok() {
             persisted = true;
         }
@@ -688,6 +704,7 @@ async fn handle_esp32_wake_config(req: &HttpRequest, ctx: &ConsoleContext) -> Ht
     HttpResponse::json_ok(&serde_json::json!({
         "ok": true,
         "wake_post_tap": canonical,
+        "wake_claim_extra_tap": claim_enabled,
         "persisted": persisted,
     }))
 }
@@ -1091,6 +1108,9 @@ async fn handle_system_config_save(req: &HttpRequest, ctx: &ConsoleContext) -> H
     match ctx.system.save_editable_config(&dto) {
         Ok(saved) => {
             let _ = ctx.esp32.set_wake_post_tap(&saved.wake_post_tap).await;
+            ctx.esp32
+                .set_wake_claim_extra_tap(saved.wake_claim_extra_tap)
+                .await;
             ctx.server_state.set_encrypt_video(saved.encrypt_video);
             HttpResponse::json_ok(&serde_json::json!({
                 "ok": true,

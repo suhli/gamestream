@@ -109,6 +109,7 @@ pub async fn start_web_console(
         cfg.scripts_dir.clone(),
         crate::esp32::ESP32_DISCOVERY_UDP_PORT,
         &cfg.wake_post_tap,
+        cfg.wake_claim_extra_tap,
     );
     let preview = PreviewHub::new(
         server_state.clone(),

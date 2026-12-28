@@ -116,7 +116,7 @@ tls_enabled = false
 | `POST` | `/api/v1/session/{terminate,idr,bitrate}` | Cookie + CSRF | 结束会话 / 请求 IDR / 动态调整码率 |
 | `GET` | `/api/v1/esp32/status` | Cookie | 查询 ESP32 实时或缓存状态 |
 | `POST` | `/api/v1/esp32/{discover,pair,unpair,learn,wake,reboot,hid-action}` | Cookie + CSRF | ESP32 发现、配对、学习、唤醒（含 HDMI 验证）、受控重启与 USB HID 按键（`a`/`unlock`/`home`） |
-| `PUT` | `/api/v1/esp32/wake-config` | Cookie + CSRF | 配置并持久化唤醒后自动 USB 按 A 键策略（`none` / `once` / `triple`） |
+| `PUT` | `/api/v1/esp32/wake-config` | Cookie + CSRF | 配置并持久化唤醒后自动 USB 按 A 键策略（`wake_post_tap`: `none`/`once`/`triple` 与 `wake_claim_extra_tap`: 新连接认领额外 +1 下 A） |
 | `GET` | `/api/v1/hdmi/status` | Cookie | HDMI 输入信号与预览状态 |
 | `POST` | `/api/v1/hdmi/reinit` | Cookie + CSRF | 受控重初始化采集（活跃串流时仅发 IDR） |
 | `POST` | `/api/v1/hdmi/input/tap` | Cookie + CSRF | 预览空闲时发送单次 Switch USB HID 按键（`a`/`b`/`x`/`y`/十字键/`l`/`r`/`zl`/`zr`/`minus`/`plus`/`home`/`capture`/`unlock`）；预览 WebSocket 连接后支持实时长按与多键组合 |

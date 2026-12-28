@@ -649,12 +649,14 @@ fn parse_boot_a_taps(raw: Option<&str>) -> Option<BootATapCount> {
     match raw {
         None | Some("") | Some("0") => None,
         Some("1") => Some(BootATapCount::Once),
+        Some("2") => Some(BootATapCount::OnceWithClaim),
         Some("3") => Some(BootATapCount::Triple),
+        Some("4") => Some(BootATapCount::TripleWithClaim),
         Some(other) => {
             warn!(
                 env = BOOT_A_TAPS_ENV,
                 value = other,
-                "ignoring unsupported boot A tap count (expected only 1 or 3 to arm sequence)"
+                "ignoring unsupported boot A tap count (expected 1, 2, 3, or 4 to arm sequence)"
             );
             None
         }
@@ -666,15 +668,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_boot_a_taps_accepts_only_explicit_one_or_three() {
+    fn parse_boot_a_taps_accepts_only_explicit_one_through_four() {
         assert_eq!(parse_boot_a_taps(None), None);
         assert_eq!(parse_boot_a_taps(Some("")), None);
         assert_eq!(parse_boot_a_taps(Some("0")), None);
         assert_eq!(parse_boot_a_taps(Some("1")), Some(BootATapCount::Once));
+        assert_eq!(
+            parse_boot_a_taps(Some("2")),
+            Some(BootATapCount::OnceWithClaim)
+        );
         assert_eq!(parse_boot_a_taps(Some("3")), Some(BootATapCount::Triple));
-        for invalid in [
-            "2", "4", "-1", " 1", "1 ", "once", "triple", "unlock", "none",
-        ] {
+        assert_eq!(
+            parse_boot_a_taps(Some("4")),
+            Some(BootATapCount::TripleWithClaim)
+        );
+        for invalid in ["5", "-1", " 1", "1 ", "once", "triple", "unlock", "none"] {
             assert_eq!(
                 parse_boot_a_taps(Some(invalid)),
                 None,

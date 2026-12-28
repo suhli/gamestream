@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -112,6 +112,7 @@ pub struct Esp32StatusSnapshot {
     pub stale: bool,
     pub last_error: Option<String>,
     pub wake_post_tap: String,
+    pub wake_claim_extra_tap: bool,
     pub wake_status: WakeAttemptSummary,
 }
 
@@ -200,6 +201,7 @@ pub struct Esp32Manager {
     scripts_dir: PathBuf,
     discovery_port: u16,
     wake_post_tap_count: AtomicU8,
+    wake_claim_extra_tap: AtomicBool,
     runtime: Mutex<Esp32Runtime>,
 }
 
@@ -210,6 +212,7 @@ impl Esp32Manager {
             PathBuf::from("."),
             ESP32_DISCOVERY_UDP_PORT,
             "once",
+            true,
         )
     }
 
@@ -218,6 +221,7 @@ impl Esp32Manager {
         scripts_dir: PathBuf,
         discovery_port: u16,
         wake_post_tap: &str,
+        wake_claim_extra_tap: bool,
     ) -> Arc<Self> {
         let (tap_label, tap_count) = parse_wake_post_tap(wake_post_tap).unwrap_or(("once", 1));
         let initial_conf = load_waker_conf(&conf_path);
@@ -246,6 +250,7 @@ impl Esp32Manager {
                 stale: true,
                 last_error: None,
                 wake_post_tap: tap_label.to_string(),
+                wake_claim_extra_tap,
                 wake_status: WakeAttemptSummary::default(),
             },
             None => Esp32StatusSnapshot {
@@ -272,6 +277,7 @@ impl Esp32Manager {
                 stale: false,
                 last_error: None,
                 wake_post_tap: tap_label.to_string(),
+                wake_claim_extra_tap,
                 wake_status: WakeAttemptSummary::default(),
             },
         };
@@ -281,6 +287,7 @@ impl Esp32Manager {
             scripts_dir,
             discovery_port,
             wake_post_tap_count: AtomicU8::new(tap_count),
+            wake_claim_extra_tap: AtomicBool::new(wake_claim_extra_tap),
             runtime: Mutex::new(Esp32Runtime {
                 snapshot: initial_snap,
                 last_wake_trigger: None,
@@ -294,12 +301,23 @@ impl Esp32Manager {
         tap_count_to_label(self.wake_post_tap_count.load(Ordering::Relaxed))
     }
 
+    pub fn wake_claim_extra_tap(&self) -> bool {
+        self.wake_claim_extra_tap.load(Ordering::Relaxed)
+    }
+
     pub async fn set_wake_post_tap(&self, mode: &str) -> Result<&'static str, String> {
         let (label, count) = parse_wake_post_tap(mode)?;
         self.wake_post_tap_count.store(count, Ordering::Relaxed);
         let mut rt = self.runtime.lock().await;
         rt.snapshot.wake_post_tap = label.to_string();
         Ok(label)
+    }
+
+    pub async fn set_wake_claim_extra_tap(&self, enabled: bool) -> bool {
+        self.wake_claim_extra_tap.store(enabled, Ordering::Relaxed);
+        let mut rt = self.runtime.lock().await;
+        rt.snapshot.wake_claim_extra_tap = enabled;
+        enabled
     }
 
     /// Execute an allowlisted USB HID button action via `<scripts_dir>/wake <action>` (no shell).
@@ -572,15 +590,22 @@ impl Esp32Manager {
             };
         }
 
-        // Persist configured post-wake A-tap policy (`none`/`once`/`triple`) BEFORE sending BLE wake,
-        // because Switch 2 Dock may power-cycle USB/PicoKVM within ~2s of waking.
+        // Persist configured post-wake A-tap policy (`none`/`once`/`triple` + optional fresh-connect
+        // controller-claim extra tap) BEFORE sending BLE wake, because Switch 2 Dock may power-cycle
+        // USB/PicoKVM within ~2s of waking.
         let tap_count = self.wake_post_tap_count.load(Ordering::Relaxed);
+        let claim_extra = self.wake_claim_extra_tap.load(Ordering::Relaxed);
         if let Some(parent) = self.conf_path.parent() {
             let marker = parent.join("wake_pending_tap_a");
             if tap_count == 0 {
                 let _ = fs::remove_file(&marker);
             } else {
-                let content = if tap_count >= 3 { b"3\n" } else { b"1\n" };
+                let content: &[u8] = match (tap_count >= 3, claim_extra) {
+                    (false, false) => b"1\n",
+                    (false, true) => b"2\n",
+                    (true, false) => b"3\n",
+                    (true, true) => b"4\n",
+                };
                 if let Ok(mut f) = File::create(&marker) {
                     let _ = f.write_all(content);
                     let _ = f.sync_all();
@@ -650,12 +675,14 @@ impl Esp32Manager {
                                 let _ = fs::remove_file(parent.join("wake_pending_tap_a"));
                             }
                             tokio::time::sleep(Duration::from_millis(1200)).await;
-                            for i in 0..tap_count {
+                            let total_taps = tap_count + u8::from(claim_extra);
+                            for i in 0..total_taps {
                                 match mgr.send_hid_action("a").await {
                                     Ok(_) => {
                                         info!(
                                             tap = i + 1,
-                                            total = tap_count,
+                                            total = total_taps,
+                                            claim_tap = claim_extra && i == 0,
                                             "in-process post-wake USB HID A tap succeeded"
                                         );
                                     }
@@ -664,8 +691,9 @@ impl Esp32Manager {
                                         break;
                                     }
                                 }
-                                if i + 1 < tap_count {
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                if i + 1 < total_taps {
+                                    let gap_ms = if claim_extra && i == 0 { 600 } else { 250 };
+                                    tokio::time::sleep(Duration::from_millis(gap_ms)).await;
                                 }
                             }
                         }

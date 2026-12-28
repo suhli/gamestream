@@ -134,6 +134,7 @@ export interface Esp32StatusSnapshot {
   stale: boolean;
   last_error: string | null;
   wake_post_tap: 'none' | 'once' | 'triple';
+  wake_claim_extra_tap: boolean;
   wake_status: WakeAttemptSummary;
 }
 
@@ -431,6 +432,7 @@ export interface EditableConfigDto {
   web_console_allowed_cidrs: string[];
   web_console_allowed_interfaces: string[];
   wake_post_tap: 'none' | 'once' | 'triple';
+  wake_claim_extra_tap: boolean;
 }
 
 export interface OverviewResponse {
