@@ -10,6 +10,7 @@ pub mod assets;
 pub mod auth;
 pub mod esp32;
 pub mod http;
+pub mod input;
 pub mod logs;
 pub mod metrics;
 pub mod network;
@@ -33,6 +34,7 @@ use crate::api::ConsoleContext;
 use crate::auth::AuthManager;
 use crate::esp32::Esp32Manager;
 use crate::http::{read_http_request, CidrAllowlist, HttpResponse};
+use crate::input::WebInputController;
 use crate::logs::LogBuffer;
 use crate::metrics::{HardwareSensorProvider, MetricsCollector};
 use crate::network::{NetworkProvider, TailscaleProvider};
@@ -113,6 +115,7 @@ pub async fn start_web_console(
         cfg.preview_max_clients,
         cfg.preview_max_queue_frames,
     );
+    let input = WebInputController::new(server_state.clone());
     let system = SystemManager::new(
         server_state.clone(),
         options.config_path,
@@ -138,6 +141,7 @@ pub async fn start_web_console(
         metrics: metrics.clone(),
         esp32,
         preview: preview.clone(),
+        input,
         system,
         network_provider,
         started_at_unix,

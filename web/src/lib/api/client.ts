@@ -159,6 +159,11 @@ export const api = {
   hdmiStatus: () => request<HdmiStatusSnapshot>('/api/v1/hdmi/status'),
   hdmiReinit: () =>
     request<{ ok: boolean; message: string }>('/api/v1/hdmi/reinit', { method: 'POST' }),
+  hdmiInputTap: (button: string, duration_ms = 90) =>
+    request<{ ok: boolean; message: string; sink: string }>('/api/v1/hdmi/input/tap', {
+      method: 'POST',
+      body: { button, duration_ms },
+    }),
 
   metricsCurrent: () => request<MetricsSample>('/api/v1/metrics/current'),
   metricsHistory: (range: '1m' | '5m' | '15m' | '1h') =>

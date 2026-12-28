@@ -13,6 +13,7 @@ gamestream-protocol = { workspace = true }
 gamestream-server = { workspace = true, default-features = false }
 hex = { workspace = true }
 httparse = { workspace = true }
+input-core = { workspace = true }
 media-core = { workspace = true }
 rand = { workspace = true }
 ring = { workspace = true }

@@ -24,6 +24,7 @@ crates/web-console (可选 Cargo feature `web-console`)
    ├─ esp32.rs       原生复用 ESP32 BLE Waker 协议（UDP 47995 / HTTP / waker.conf / HDMI 唤醒验证）
    ├─ network.rs     可扩展 NetworkProvider 抽象（首期 Tailscale，预留 EasyTier / ZeroTier）
    ├─ preview/       纯 Rust H.264/H.265/Opus fMP4 封装器 + 有界多订阅预览分发（优先保障 GameStream）
+   ├─ input.rs       HDMI 预览按键输入桥接（直连现有 InputSink/USB Gadget，活跃串流自动锁定防冲突）
    ├─ logs.rs        tracing_subscriber 有界内存日志层 + 敏感信息脱敏 + 诊断报告导出
    └─ system.rs      白名单服务控制状态机 + USB Gadget 状态 + 校验原子保存 TOML 配置
 ```
@@ -118,6 +119,7 @@ tls_enabled = false
 | `PUT` | `/api/v1/esp32/wake-config` | Cookie + CSRF | 配置并持久化唤醒后自动 USB 按 A 键策略（`none` / `once` / `triple`） |
 | `GET` | `/api/v1/hdmi/status` | Cookie | HDMI 输入信号与预览状态 |
 | `POST` | `/api/v1/hdmi/reinit` | Cookie + CSRF | 受控重初始化采集（活跃串流时仅发 IDR） |
+| `POST` | `/api/v1/hdmi/input/tap` | Cookie + CSRF | 预览空闲时发送单次 Switch USB HID 按键（`a`/`b`/`x`/`y`/十字键/`l`/`r`/`zl`/`zr`/`minus`/`plus`/`home`/`capture`/`unlock`）；预览 WebSocket 连接后支持实时长按与多键组合 |
 | `GET` | `/api/v1/hdmi/preview/ws` | Cookie（WS 升级） | 二进制 fMP4/MSE 实时预览流（`0x01` VideoInit, `0x02` VideoSeg, `0x03` AudioInit, `0x04` AudioSeg） |
 | `GET` | `/api/v1/metrics/{current,history}` | Cookie | 当前指标与历史趋势（`range=1m|5m|15m|1h`） |
 | `GET` | `/api/v1/network/status` | Cookie | LAN、UPnP、管理边界与 Tailscale 节点状态 |

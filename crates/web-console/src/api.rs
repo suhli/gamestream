@@ -17,6 +17,7 @@ use crate::http::{
     send_sse_event, send_sse_headers, send_sse_keepalive, upgrade_websocket, ws_read_message,
     ws_write_frame, HttpRequest, HttpResponse, WsMessage,
 };
+use crate::input::{WebGamepadInput, WebInputController};
 use crate::logs::{matches_filter, redact_sensitive, tail_external_log_file, LogBuffer, LogFilter};
 use crate::metrics::MetricsCollector;
 use crate::network::{NetworkProvider, OverlayAction};
@@ -33,6 +34,7 @@ pub struct ConsoleContext {
     pub metrics: Arc<MetricsCollector>,
     pub esp32: Arc<Esp32Manager>,
     pub preview: Arc<PreviewHub>,
+    pub input: Arc<WebInputController>,
     pub system: Arc<SystemManager>,
     pub network_provider: Arc<dyn NetworkProvider>,
     pub started_at_unix: u64,
@@ -274,7 +276,7 @@ async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
         ("PUT", "/api/v1/esp32/wake-config") => handle_esp32_wake_config(req, ctx).await,
         ("POST", "/api/v1/esp32/hid-action") => handle_esp32_hid_action(req, ctx).await,
 
-        // HDMI status & reinit
+        // HDMI status, reinit & fallback single-button input tap
         ("GET", "/api/v1/hdmi/status") => {
             let st = ctx.preview.status().await;
             HttpResponse::json_ok(&st)
@@ -283,6 +285,7 @@ async fn dispatch_api(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
             Ok(msg) => HttpResponse::json_ok(&serde_json::json!({ "ok": true, "message": msg })),
             Err(e) => HttpResponse::error_json(500, "hdmi_reinit_failed", e),
         },
+        ("POST", "/api/v1/hdmi/input/tap") => handle_hdmi_input_tap(req, ctx).await,
 
         // Performance Metrics
         ("GET", "/api/v1/metrics/current") => {
@@ -1231,15 +1234,18 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
 
     struct PreviewGuard {
         hub: Arc<PreviewHub>,
+        input: Arc<WebInputController>,
         id: u64,
     }
     impl Drop for PreviewGuard {
         fn drop(&mut self) {
+            self.input.release_for_viewer_sync(self.id);
             self.hub.unsubscribe(self.id);
         }
     }
     let _guard = PreviewGuard {
         hub: ctx.preview.clone(),
+        input: ctx.input.clone(),
         id: viewer_id,
     };
 
@@ -1283,6 +1289,51 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
                             if let Some(audio_on) = cmd.get("audio").and_then(|v| v.as_bool()) {
                                 ctx.preview.set_viewer_audio(viewer_id, audio_on);
                             }
+                            if let Some(input_val) = cmd.get("input") {
+                                match serde_json::from_value::<WebGamepadInput>(input_val.clone()) {
+                                    Ok(parsed) => {
+                                        if let Err(err) =
+                                            ctx.input.apply_ws_state(viewer_id, &parsed).await
+                                        {
+                                            let msg = serde_json::json!({
+                                                "type": "input_error",
+                                                "message": err,
+                                            })
+                                            .to_string();
+                                            let _ =
+                                                ws_write_frame(&mut writer, 0x01, msg.as_bytes())
+                                                    .await;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = serde_json::json!({
+                                            "type": "input_error",
+                                            "message": format!("Invalid input payload: {e}"),
+                                        })
+                                        .to_string();
+                                        let _ = ws_write_frame(&mut writer, 0x01, msg.as_bytes())
+                                            .await;
+                                    }
+                                }
+                            } else if let Some(tap_btn) =
+                                cmd.get("input_tap").and_then(|v| v.as_str())
+                            {
+                                let duration_ms = cmd
+                                    .get("duration_ms")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(90);
+                                let input_ctrl = ctx.input.clone();
+                                let btn_owned = tap_btn.to_string();
+                                tokio::spawn(async move {
+                                    let _ = input_ctrl.tap_button(&btn_owned, duration_ms).await;
+                                });
+                            } else if cmd
+                                .get("input_reset")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                            {
+                                ctx.input.release_for_viewer(viewer_id).await;
+                            }
                         }
                     }
                     Ok(WsMessage::Pong(_) | WsMessage::Binary(_)) => {}
@@ -1313,8 +1364,31 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    ctx.input.release_for_viewer(viewer_id).await;
     debug!(viewer_id, "HDMI preview WebSocket closed");
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct HdmiInputTapPayload {
+    button: String,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+async fn handle_hdmi_input_tap(req: &HttpRequest, ctx: &ConsoleContext) -> HttpResponse {
+    let Ok(payload) = serde_json::from_slice::<HdmiInputTapPayload>(&req.body) else {
+        return HttpResponse::error_json(400, "invalid_json", "Expected {\"button\":\"a\"}");
+    };
+    let duration_ms = payload.duration_ms.unwrap_or(90);
+    match ctx.input.tap_button(&payload.button, duration_ms).await {
+        Ok(msg) => HttpResponse::json_ok(&serde_json::json!({
+            "ok": true,
+            "message": msg,
+            "sink": ctx.input.sink_name(),
+        })),
+        Err(e) => HttpResponse::error_json(409, "hdmi_input_failed", e),
+    }
 }
 
 fn now_unix_secs() -> u64 {

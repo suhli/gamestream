@@ -6,6 +6,7 @@
   import Card from '../lib/components/ui/Card.svelte';
   import Badge from '../lib/components/ui/Badge.svelte';
   import Button from '../lib/components/ui/Button.svelte';
+  import SwitchPad, { type SwitchButton } from '../lib/components/SwitchPad.svelte';
   import {
     Play,
     Square,
@@ -15,6 +16,7 @@
     VolumeX,
     RotateCw,
     AlertTriangle,
+    Gamepad2,
   } from 'lucide-svelte';
 
   const PKT_VIDEO_INIT = 0x01;
@@ -26,6 +28,9 @@
   let active = $state(false);
   let paused = $state(false);
   let audioEnabled = $state(false);
+  let showController = $state(true);
+  let keyboardEnabled = $state(false);
+  let wsConnected = $state(false);
   let playerState = $state<'idle' | 'connecting' | 'playing' | 'error' | 'unsupported'>('idle');
   let errorText = $state<string | null>(null);
   let noticeText = $state<string | null>(null);
@@ -58,6 +63,7 @@
   let reconnectAttempts = 0;
 
   const liveHdmi = $derived(appStore.liveState?.hdmi ?? hdmi);
+  const inputLockedByStream = $derived(liveHdmi?.source_mode === 'shared_gamestream');
 
   async function refreshStatus() {
     try {
@@ -85,12 +91,20 @@
       reconnectTimer = null;
     }
     if (ws) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ input_reset: true }));
+        } catch {
+          // ignore
+        }
+      }
       ws.onclose = null;
       ws.onerror = null;
       ws.onmessage = null;
       ws.close();
       ws = null;
     }
+    wsConnected = false;
     videoQueue = [];
     audioQueue = [];
     videoSb = null;
@@ -165,6 +179,7 @@
 
     socket.onopen = () => {
       reconnectAttempts = 0;
+      wsConnected = true;
       playerState = 'playing';
       errorText = null;
     };
@@ -175,6 +190,7 @@
           const msg = JSON.parse(ev.data) as { type?: string; message?: string; hdmi?: HdmiStatusSnapshot };
           if (msg.hdmi) hdmi = msg.hdmi;
           if (msg.type === 'notice' && msg.message) noticeText = msg.message;
+          if (msg.type === 'input_error' && msg.message) appStore.toast(msg.message, 'warn');
         } catch {
           // ignore
         }
@@ -185,10 +201,12 @@
     };
 
     socket.onerror = () => {
+      wsConnected = false;
       errorText = 'WebSocket preview connection error';
     };
 
     socket.onclose = () => {
+      wsConnected = false;
       if (!active) return;
       if (reconnectAttempts < 5) {
         reconnectAttempts++;
@@ -369,6 +387,26 @@
     }
   }
 
+  function handlePadStateChange(buttons: SwitchButton[]) {
+    if (inputLockedByStream) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ input: { buttons } }));
+    }
+  }
+
+  async function handlePadTap(button: SwitchButton | 'unlock') {
+    if (inputLockedByStream) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ input_tap: button, duration_ms: 90 }));
+      return;
+    }
+    try {
+      await api.hdmiInputTap(button, 90);
+    } catch (e) {
+      appStore.toast(e instanceof ApiError ? e.message : String(e), 'error');
+    }
+  }
+
   async function reinitCapture() {
     try {
       const res = await api.hdmiReinit();
@@ -527,6 +565,14 @@
             <Maximize2 class="h-3.5 w-3.5" /> {appStore.t.hdmi.fullscreen}
           </Button>
         {/if}
+        <Button
+          variant="ghost"
+          size="sm"
+          onclick={() => (showController = !showController)}
+        >
+          <Gamepad2 class="h-3.5 w-3.5 {showController ? 'text-sky-400' : ''}" />
+          {appStore.t.hdmi.controllerToggle}
+        </Button>
       </div>
 
       <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300">
@@ -539,4 +585,15 @@
       </div>
     </div>
   </div>
+
+  {#if showController}
+    <SwitchPad
+      disabled={inputLockedByStream}
+      {wsConnected}
+      {keyboardEnabled}
+      onStateChange={handlePadStateChange}
+      onTap={handlePadTap}
+      onToggleKeyboard={() => (keyboardEnabled = !keyboardEnabled)}
+    />
+  {/if}
 </div>
