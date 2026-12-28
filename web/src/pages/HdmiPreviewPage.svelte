@@ -6,7 +6,10 @@
   import Card from '../lib/components/ui/Card.svelte';
   import Badge from '../lib/components/ui/Badge.svelte';
   import Button from '../lib/components/ui/Button.svelte';
-  import SwitchPad, { type SwitchButton } from '../lib/components/SwitchPad.svelte';
+  import SwitchPad, {
+    type SwitchButton,
+    type SwitchPadState,
+  } from '../lib/components/SwitchPad.svelte';
   import {
     Play,
     Square,
@@ -141,7 +144,12 @@
       ch.onerror = null;
       if (ch.readyState === 'open') {
         try {
-          ch.send(JSON.stringify({ input: { buttons: [] }, seq: ++inputSeq }));
+          ch.send(
+            JSON.stringify({
+              input: { buttons: [], lx: 0, ly: 0, rx: 0, ry: 0 },
+              seq: ++inputSeq,
+            })
+          );
         } catch {
           // ignore
         }
@@ -913,19 +921,25 @@
     }
   }
 
-  function handlePadStateChange(buttons: SwitchButton[]) {
+  function handlePadStateChange(state: SwitchPadState) {
     if (inputLockedByStream) return;
     clearReleaseBursts();
+    const isNeutral =
+      state.buttons.length === 0 &&
+      state.lx === 0 &&
+      state.ly === 0 &&
+      state.rx === 0 &&
+      state.ry === 0;
     if (inputDc && inputDc.readyState === 'open') {
       const seq = ++inputSeq;
-      const payload = JSON.stringify({ input: { buttons }, seq });
+      const payload = JSON.stringify({ input: state, seq });
       try {
         inputDc.send(payload);
       } catch {
         // ignore
       }
-      if (buttons.length === 0) {
-        // Redundant neutral releases eliminate any chance of a lost UDP release causing Switch auto-repeat
+      if (isNeutral) {
+        // Redundant neutral releases eliminate any chance of a lost UDP release causing Switch stick drift or auto-repeat
         for (const delayMs of [25, 60]) {
           const tid = window.setTimeout(() => {
             if (inputDc && inputDc.readyState === 'open' && inputSeq === seq) {
@@ -943,11 +957,11 @@
     }
     if (dc && dc.readyState === 'open') {
       const seq = ++inputSeq;
-      dc.send(JSON.stringify({ input: { buttons }, seq }));
+      dc.send(JSON.stringify({ input: state, seq }));
       return;
     }
     if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ input: { buttons } }));
+      ws.send(JSON.stringify({ input: state }));
     }
   }
 

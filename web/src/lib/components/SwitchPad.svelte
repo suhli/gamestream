@@ -30,16 +30,26 @@
     | 'r'
     | 'zl'
     | 'zr'
+    | 'l3'
+    | 'r3'
     | 'minus'
     | 'plus'
     | 'home'
     | 'capture';
 
+  export interface SwitchPadState {
+    buttons: SwitchButton[];
+    lx: number;
+    ly: number;
+    rx: number;
+    ry: number;
+  }
+
   interface Props {
     disabled?: boolean;
     wsConnected?: boolean;
     keyboardEnabled?: boolean;
-    onStateChange: (buttons: SwitchButton[]) => void;
+    onStateChange: (state: SwitchPadState) => void;
     onTap: (button: SwitchButton | 'unlock') => void;
     onToggleKeyboard: () => void;
   }
@@ -90,7 +100,32 @@
   let flashTimer: number | null = null;
   let lastEmittedKey = '';
 
-  function recomputeAndEmit(forceNeutral = false) {
+  // Analog stick state: visual offsets in pixels (-maxRadius..+maxRadius) and HID axes (-32767..+32767, +Y = UP)
+  let leftStickEl = $state<HTMLDivElement | null>(null);
+  let rightStickEl = $state<HTMLDivElement | null>(null);
+  let leftStickPointerId: number | null = null;
+  let rightStickPointerId: number | null = null;
+  let leftStickActive = $state(false);
+  let rightStickActive = $state(false);
+  let leftKnobX = $state(0);
+  let leftKnobY = $state(0);
+  let rightKnobX = $state(0);
+  let rightKnobY = $state(0);
+  let lxAxis = 0;
+  let lyAxis = 0;
+  let rxAxis = 0;
+  let ryAxis = 0;
+  let stickThrottleTimer: number | null = null;
+  let lastEmitTs = 0;
+
+  const STICK_DEADZONE = 0.08;
+  const STICK_THROTTLE_MS = 16; // ~60 Hz smooth analog updates
+
+  function emitNow(forceNeutral = false) {
+    if (stickThrottleTimer !== null) {
+      window.clearTimeout(stickThrottleTimer);
+      stickThrottleTimer = null;
+    }
     const combined = new Set<SwitchButton>();
     if (!forceNeutral && !disabled) {
       for (const b of pointerButtons.values()) combined.add(b);
@@ -98,23 +133,166 @@
     }
     activeButtons = combined;
 
+    const lx = forceNeutral || disabled ? 0 : lxAxis;
+    const ly = forceNeutral || disabled ? 0 : lyAxis;
+    const rx = forceNeutral || disabled ? 0 : rxAxis;
+    const ry = forceNeutral || disabled ? 0 : ryAxis;
+
     if (!wsConnected) return;
     const list = Array.from(combined).sort();
-    const key = list.join(',');
+    const key = `${list.join(',')}|${lx},${ly},${rx},${ry}`;
     if (key !== lastEmittedKey || forceNeutral) {
       lastEmittedKey = key;
-      onStateChange(list);
+      lastEmitTs = performance.now();
+      onStateChange({ buttons: list, lx, ly, rx, ry });
     }
   }
 
+  function recomputeAndEmit(forceNeutral = false) {
+    emitNow(forceNeutral);
+  }
+
+  function scheduleStickEmit() {
+    if (!wsConnected || disabled) return;
+    const now = performance.now();
+    const elapsed = now - lastEmitTs;
+    if (elapsed >= STICK_THROTTLE_MS) {
+      emitNow(false);
+    } else if (stickThrottleTimer === null) {
+      stickThrottleTimer = window.setTimeout(() => {
+        stickThrottleTimer = null;
+        emitNow(false);
+      }, STICK_THROTTLE_MS - elapsed);
+    }
+  }
+
+  function updateStickFromPoint(side: 'left' | 'right', clientX: number, clientY: number) {
+    const el = side === 'left' ? leftStickEl : rightStickEl;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const maxR = Math.max(20, rect.width * 0.34);
+
+    let dx = clientX - cx;
+    let dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+    if (dist > maxR) {
+      const scale = maxR / dist;
+      dx *= scale;
+      dy *= scale;
+    }
+
+    let nx = dx / maxR;
+    let ny = dy / maxR;
+    const mag = Math.hypot(nx, ny);
+    if (mag < STICK_DEADZONE) {
+      nx = 0;
+      ny = 0;
+      dx = 0;
+      dy = 0;
+    }
+
+    // Backend convention: +X = right, +Y = UP (invert browser screen Y)
+    const ax = Math.round(nx * 32767);
+    const ay = Math.round(-ny * 32767);
+
+    if (side === 'left') {
+      leftKnobX = dx;
+      leftKnobY = dy;
+      lxAxis = ax;
+      lyAxis = ay;
+    } else {
+      rightKnobX = dx;
+      rightKnobY = dy;
+      rxAxis = ax;
+      ryAxis = ay;
+    }
+  }
+
+  function handleStickPointerDown(side: 'left' | 'right', e: PointerEvent) {
+    if (disabled || !wsConnected) return;
+    e.preventDefault();
+    const target = e.currentTarget as HTMLElement | null;
+    try {
+      target?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+    if (side === 'left') {
+      leftStickPointerId = e.pointerId;
+      leftStickActive = true;
+    } else {
+      rightStickPointerId = e.pointerId;
+      rightStickActive = true;
+    }
+    updateStickFromPoint(side, e.clientX, e.clientY);
+    emitNow(false);
+  }
+
+  function handleGlobalPointerMove(e: PointerEvent) {
+    if (e.pointerId === leftStickPointerId) {
+      e.preventDefault();
+      updateStickFromPoint('left', e.clientX, e.clientY);
+      scheduleStickEmit();
+    } else if (e.pointerId === rightStickPointerId) {
+      e.preventDefault();
+      updateStickFromPoint('right', e.clientX, e.clientY);
+      scheduleStickEmit();
+    }
+  }
+
+  function releaseStick(side: 'left' | 'right') {
+    if (side === 'left') {
+      leftStickPointerId = null;
+      leftStickActive = false;
+      leftKnobX = 0;
+      leftKnobY = 0;
+      lxAxis = 0;
+      lyAxis = 0;
+    } else {
+      rightStickPointerId = null;
+      rightStickActive = false;
+      rightKnobX = 0;
+      rightKnobY = 0;
+      rxAxis = 0;
+      ryAxis = 0;
+    }
+    // Always flush center immediately (never throttle release-to-center)
+    emitNow(false);
+  }
+
   function releaseAll() {
-    const hadAny = pointerButtons.size > 0 || keyboardButtons.size > 0 || lastEmittedKey !== '';
+    if (stickThrottleTimer !== null) {
+      window.clearTimeout(stickThrottleTimer);
+      stickThrottleTimer = null;
+    }
+    const hadAny =
+      pointerButtons.size > 0 ||
+      keyboardButtons.size > 0 ||
+      lxAxis !== 0 ||
+      lyAxis !== 0 ||
+      rxAxis !== 0 ||
+      ryAxis !== 0 ||
+      lastEmittedKey !== '';
     pointerButtons.clear();
     keyboardButtons.clear();
+    leftStickPointerId = null;
+    rightStickPointerId = null;
+    leftStickActive = false;
+    rightStickActive = false;
+    leftKnobX = 0;
+    leftKnobY = 0;
+    rightKnobX = 0;
+    rightKnobY = 0;
+    lxAxis = 0;
+    lyAxis = 0;
+    rxAxis = 0;
+    ryAxis = 0;
     activeButtons = new Set();
     if (hadAny && wsConnected) {
       lastEmittedKey = '';
-      onStateChange([]);
+      onStateChange({ buttons: [], lx: 0, ly: 0, rx: 0, ry: 0 });
     }
   }
 
@@ -145,6 +323,16 @@
   }
 
   function handlePointerUp(e: PointerEvent) {
+    if (e.pointerId === leftStickPointerId) {
+      e.preventDefault();
+      releaseStick('left');
+      return;
+    }
+    if (e.pointerId === rightStickPointerId) {
+      e.preventDefault();
+      releaseStick('right');
+      return;
+    }
     if (!pointerButtons.has(e.pointerId)) return;
     e.preventDefault();
     pointerButtons.delete(e.pointerId);
@@ -205,6 +393,7 @@
   onMount(() => {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('pointermove', handleGlobalPointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
     window.addEventListener('blur', releaseAll);
@@ -214,11 +403,13 @@
   onDestroy(() => {
     window.removeEventListener('keydown', handleKeyDown);
     window.removeEventListener('keyup', handleKeyUp);
+    window.removeEventListener('pointermove', handleGlobalPointerMove);
     window.removeEventListener('pointerup', handlePointerUp);
     window.removeEventListener('pointercancel', handlePointerUp);
     window.removeEventListener('blur', releaseAll);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     if (flashTimer !== null) window.clearTimeout(flashTimer);
+    if (stickThrottleTimer !== null) window.clearTimeout(stickThrottleTimer);
     releaseAll();
   });
 
@@ -523,6 +714,99 @@
         </button>
         <div></div>
       </div>
+    </div>
+  </div>
+
+  <!-- Analog Dual Sticks Row (L-Stick + L3 | R-Stick + R3) -->
+  <div class="mt-4 grid grid-cols-2 items-center gap-3 border-t border-[var(--border)]/60 pt-3.5">
+    <!-- Left Analog Stick -->
+    <div class="flex flex-col items-center gap-2">
+      <div
+        bind:this={leftStickEl}
+        role="slider"
+        tabindex="-1"
+        aria-label="Left Analog Stick"
+        aria-valuemin={-32767}
+        aria-valuemax={32767}
+        aria-valuenow={0}
+        onpointerdown={(e) => handleStickPointerDown('left', e)}
+        onpointerup={handlePointerUp}
+        onpointercancel={handlePointerUp}
+        onlostpointercapture={handlePointerUp}
+        oncontextmenu={(e) => e.preventDefault()}
+        class="relative flex h-[112px] w-[112px] sm:h-[124px] sm:w-[124px] touch-none select-none items-center justify-center rounded-full border-2 transition-colors {disabled || !wsConnected
+          ? 'border-[var(--border)] bg-[var(--bg)] opacity-45 cursor-not-allowed'
+          : leftStickActive
+            ? 'border-[var(--accent)] bg-[var(--accent)]/10 cursor-grabbing'
+            : 'border-[var(--border)] bg-[var(--bg)] hover:border-[var(--accent)]/60 cursor-grab'}"
+      >
+        <div class="pointer-events-none absolute inset-3 rounded-full border border-dashed border-[var(--border)]/60"></div>
+        <div
+          class="pointer-events-none flex h-11 w-11 items-center justify-center rounded-full border text-xs font-bold shadow-sm transition-colors {leftStickActive
+            ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+            : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--fg)]'}"
+          style="transform: translate3d({leftKnobX}px, {leftKnobY}px, 0);"
+        >
+          L
+        </div>
+      </div>
+      <button
+        type="button"
+        {disabled}
+        onpointerdown={(e) => handlePointerDown('l3', e)}
+        onpointerup={handlePointerUp}
+        onpointercancel={handlePointerUp}
+        onlostpointercapture={handlePointerUp}
+        oncontextmenu={(e) => e.preventDefault()}
+        class="{padBtnBase} h-7 w-14 text-[11px] {isPressed('l3') ? padActive : padIdle}"
+      >
+        L3
+      </button>
+    </div>
+
+    <!-- Right Analog Stick -->
+    <div class="flex flex-col items-center gap-2">
+      <div
+        bind:this={rightStickEl}
+        role="slider"
+        tabindex="-1"
+        aria-label="Right Analog Stick"
+        aria-valuemin={-32767}
+        aria-valuemax={32767}
+        aria-valuenow={0}
+        onpointerdown={(e) => handleStickPointerDown('right', e)}
+        onpointerup={handlePointerUp}
+        onpointercancel={handlePointerUp}
+        onlostpointercapture={handlePointerUp}
+        oncontextmenu={(e) => e.preventDefault()}
+        class="relative flex h-[112px] w-[112px] sm:h-[124px] sm:w-[124px] touch-none select-none items-center justify-center rounded-full border-2 transition-colors {disabled || !wsConnected
+          ? 'border-[var(--border)] bg-[var(--bg)] opacity-45 cursor-not-allowed'
+          : rightStickActive
+            ? 'border-[var(--accent)] bg-[var(--accent)]/10 cursor-grabbing'
+            : 'border-[var(--border)] bg-[var(--bg)] hover:border-[var(--accent)]/60 cursor-grab'}"
+      >
+        <div class="pointer-events-none absolute inset-3 rounded-full border border-dashed border-[var(--border)]/60"></div>
+        <div
+          class="pointer-events-none flex h-11 w-11 items-center justify-center rounded-full border text-xs font-bold shadow-sm transition-colors {rightStickActive
+            ? 'border-[var(--accent)] bg-[var(--accent)] text-white'
+            : 'border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--fg)]'}"
+          style="transform: translate3d({rightKnobX}px, {rightKnobY}px, 0);"
+        >
+          R
+        </div>
+      </div>
+      <button
+        type="button"
+        {disabled}
+        onpointerdown={(e) => handlePointerDown('r3', e)}
+        onpointerup={handlePointerUp}
+        onpointercancel={handlePointerUp}
+        onlostpointercapture={handlePointerUp}
+        oncontextmenu={(e) => e.preventDefault()}
+        class="{padBtnBase} h-7 w-14 text-[11px] {isPressed('r3') ? padActive : padIdle}"
+      >
+        R3
+      </button>
     </div>
   </div>
 

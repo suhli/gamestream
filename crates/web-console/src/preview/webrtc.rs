@@ -480,10 +480,14 @@ async fn run_webrtc_session(
                                         input_val.clone(),
                                     ) {
                                         Ok(parsed) => {
-                                            info!(
+                                            debug!(
                                                 session_id = %session_id,
                                                 seq = ?seq_opt,
                                                 buttons = ?parsed.buttons,
+                                                lx = parsed.lx,
+                                                ly = parsed.ly,
+                                                rx = parsed.rx,
+                                                ry = parsed.ry,
                                                 "WebRTC gamepad input"
                                             );
                                             if let Err(err) =
