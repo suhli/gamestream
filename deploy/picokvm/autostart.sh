@@ -225,64 +225,46 @@ do_boot() {
     fi
 
     # 2b. Re-assert Switch HID gamepad AFTER kvm_app has exited (prevents early-boot race where
-    #     kvm_app resets /sys/kernel/config/usb_gadget/kvm and removes /dev/hidg3), then perform
-    #     any pending one-shot post-BLE-wake A-button tap before waiting for DHCP/Tailscale.
+    #     kvm_app resets /sys/kernel/config/usb_gadget/kvm and removes /dev/hidg3), then atomically
+    #     consume any one-shot post-BLE-wake A-tap marker without delaying DHCP/streamd startup.
     if [ -x "${SCRIPT_DIR}/usb-gamepad.sh" ]; then
         "${SCRIPT_DIR}/usb-gamepad.sh" enable || log "WARNING: post-takeover usb-gamepad.sh enable failed."
     fi
+    boot_a_taps=0
     wake_marker="${SCRIPT_DIR}/data/wake_pending_tap_a"
-    if [ -f "$wake_marker" ]; then
-        tap_mode="$(tr -d ' \r\n' < "$wake_marker" 2>/dev/null || echo 1)"
+    if [ -L "$wake_marker" ]; then
         rm -f "$wake_marker"
         sync
-        tap_count=1
-        case "$tap_mode" in
-            0|none|off|false) tap_count=0 ;;
-            3|triple|unlock)  tap_count=3 ;;
-            *)                tap_count=1 ;;
-        esac
-        if [ "$tap_count" -gt 0 ] && [ -x "${SCRIPT_DIR}/wake" ]; then
-            tap_udc="${cur_udc:-}"
-            if [ -z "$tap_udc" ]; then
-                for d in /sys/class/udc/*; do
-                    [ -d "$d" ] || continue
-                    tap_udc="$(basename "$d")"
-                    break
-                done
-            fi
-            u_wait=0
-            udc_state="unknown"
-            while [ "$u_wait" -lt 16 ]; do
-                if [ -n "$tap_udc" ]; then
-                    udc_state="$(cat "/sys/class/udc/${tap_udc}/state" 2>/dev/null || echo unknown)"
-                fi
-                if [ "$udc_state" = "configured" ] && [ -c "/run/gamestream/hidg-gamepad" ]; then
-                    break
-                fi
-                sleep 0.5
-                u_wait=$((u_wait + 1))
-            done
-            if [ "$udc_state" = "configured" ] && [ -c "/run/gamestream/hidg-gamepad" ]; then
-                log "Post-BLE-wake marker detected (mode=${tap_mode}, taps=${tap_count}) with UDC=configured & HID ready; tapping A..."
-                sleep 1
-                n=1
-                while [ "$n" -le "$tap_count" ]; do
-                    if "${SCRIPT_DIR}/wake" a; then
-                        log "Post-wake A tap ${n}/${tap_count} succeeded."
-                    else
-                        log "WARNING: post-wake A tap ${n}/${tap_count} failed (non-fatal)."
-                    fi
-                    if [ "$n" -lt "$tap_count" ]; then
-                        usleep 250000 2>/dev/null || sleep 0.25
-                    fi
-                    n=$((n + 1))
-                done
-            else
-                log "Cleared stale post-BLE-wake marker after wait (UDC state=${udc_state}, hidg=$(ls -l /run/gamestream/hidg-gamepad 2>/dev/null || echo missing))."
-            fi
+        log "WARNING: Refusing symlink post-BLE-wake marker at ${wake_marker}; removed and failing closed (GAMESTREAM_BOOT_A_TAPS=0)."
+    elif [ -f "$wake_marker" ]; then
+        wake_claimed="${wake_marker}.consumed.$$"
+        if mv -f "$wake_marker" "$wake_claimed" 2>/dev/null; then
+            tap_mode="$(tr -d ' \t\r\n' < "$wake_claimed" 2>/dev/null || true)"
+            rm -f "$wake_claimed"
+            sync
+            case "$tap_mode" in
+                0|none)
+                    boot_a_taps=0
+                    log "Post-BLE-wake marker consumed (mode=${tap_mode}); boot A taps disabled."
+                    ;;
+                1|once)
+                    boot_a_taps=1
+                    log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=1 to streamd."
+                    ;;
+                3|triple|unlock)
+                    boot_a_taps=3
+                    log "Post-BLE-wake marker consumed (mode=${tap_mode}); passing GAMESTREAM_BOOT_A_TAPS=3 to streamd."
+                    ;;
+                *)
+                    boot_a_taps=0
+                    log "WARNING: Invalid post-BLE-wake marker value '${tap_mode}'; failing closed (GAMESTREAM_BOOT_A_TAPS=0)."
+                    ;;
+            esac
         else
-            log "Post-BLE-wake A tap disabled by marker (mode=${tap_mode})."
+            log "WARNING: Failed to atomically claim post-BLE-wake marker; failing closed (GAMESTREAM_BOOT_A_TAPS=0)."
         fi
+    elif [ -e "$wake_marker" ]; then
+        log "WARNING: Ignoring non-regular post-BLE-wake marker at ${wake_marker}; failing closed (GAMESTREAM_BOOT_A_TAPS=0)."
     fi
 
     # 3. Wait up to 25s for eth0 to receive a DHCP IPv4 address so mDNS/RTSP advertise LAN IP.
@@ -304,8 +286,8 @@ do_boot() {
 
     # 4. Re-assert Switch HID gadget (idempotent) and launch streamd.
     if [ -x "${SCRIPT_DIR}/start.sh" ]; then
-        log "Launching streamd via start.sh..."
-        "${SCRIPT_DIR}/start.sh" "${SCRIPT_DIR}/streamd.toml"
+        log "Launching streamd via start.sh (GAMESTREAM_BOOT_A_TAPS=${boot_a_taps})..."
+        GAMESTREAM_BOOT_A_TAPS="${boot_a_taps}" "${SCRIPT_DIR}/start.sh" "${SCRIPT_DIR}/streamd.toml"
         log "=== GameStream boot autostart complete ==="
     else
         log "ERROR: ${SCRIPT_DIR}/start.sh missing or not executable."

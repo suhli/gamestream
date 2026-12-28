@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use backend_test::LogInputSink;
 #[cfg(feature = "backend-usb-gadget")]
-use backend_usb_gadget::{UsbGadgetConfig, UsbGadgetInputSink, UsbGamepadProfile};
+use backend_usb_gadget::{BootATapCount, UsbGadgetConfig, UsbGadgetInputSink, UsbGamepadProfile};
 use clap::Parser;
 use gamestream_server::{start_server, ServerConfig, StreamBackendFactory};
 use input_core::{GamepadState, InputError, InputSink};
@@ -331,7 +331,19 @@ async fn async_main(cli: Cli, cpus: usize) -> Result<()> {
                     device_path: cfg.input.device_path.clone(),
                     nintendo_button_layout: cfg.input.nintendo_button_layout,
                 };
-                let sink = UsbGadgetInputSink::new(usb_cfg).map_err(|e| {
+                let boot_a_taps = parse_boot_a_taps(std::env::var(BOOT_A_TAPS_ENV).ok().as_deref());
+                let sink = match boot_a_taps {
+                    Some(taps) => {
+                        info!(
+                            taps = taps.count(),
+                            device = %cfg.input.device_path,
+                            "arming one-shot post-BLE-wake A tap sequence on usb-gadget sink"
+                        );
+                        UsbGadgetInputSink::new_with_post_wake_a_taps(usb_cfg, taps)
+                    }
+                    None => UsbGadgetInputSink::new(usb_cfg),
+                }
+                .map_err(|e| {
                     anyhow!(
                         "failed to initialize usb-gadget input sink on `{}`: {e}",
                         cfg.input.device_path
@@ -627,4 +639,47 @@ fn init_logging_with_buffer(level: &str, buffer: Arc<web_console::logs::LogBuffe
         .with(fmt_layer)
         .with(collector)
         .init();
+}
+
+#[cfg(feature = "backend-usb-gadget")]
+const BOOT_A_TAPS_ENV: &str = "GAMESTREAM_BOOT_A_TAPS";
+
+#[cfg(feature = "backend-usb-gadget")]
+fn parse_boot_a_taps(raw: Option<&str>) -> Option<BootATapCount> {
+    match raw {
+        None | Some("") | Some("0") => None,
+        Some("1") => Some(BootATapCount::Once),
+        Some("3") => Some(BootATapCount::Triple),
+        Some(other) => {
+            warn!(
+                env = BOOT_A_TAPS_ENV,
+                value = other,
+                "ignoring unsupported boot A tap count (expected only 1 or 3 to arm sequence)"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(all(test, feature = "backend-usb-gadget"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_boot_a_taps_accepts_only_explicit_one_or_three() {
+        assert_eq!(parse_boot_a_taps(None), None);
+        assert_eq!(parse_boot_a_taps(Some("")), None);
+        assert_eq!(parse_boot_a_taps(Some("0")), None);
+        assert_eq!(parse_boot_a_taps(Some("1")), Some(BootATapCount::Once));
+        assert_eq!(parse_boot_a_taps(Some("3")), Some(BootATapCount::Triple));
+        for invalid in [
+            "2", "4", "-1", " 1", "1 ", "once", "triple", "unlock", "none",
+        ] {
+            assert_eq!(
+                parse_boot_a_taps(Some(invalid)),
+                None,
+                "invalid env value `{invalid}` must fail closed"
+            );
+        }
+    }
 }
