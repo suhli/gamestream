@@ -516,6 +516,21 @@ async fn handle_clients_list(ctx: &ConsoleContext) -> HttpResponse {
         })
         .collect();
 
+    let ports = ctx.server_state.actual_ports;
+    let upnp = ctx.server_state.upnp_status.snapshot();
+    let provider = ctx.network_provider.clone();
+    let tailscale_ip = tokio::task::spawn_blocking(move || {
+        let st = provider.status();
+        if st.running {
+            st.virtual_ips.into_iter().next()
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
     HttpResponse::json_ok(&serde_json::json!({
         "clients": items,
         "pending_pin_request": pending_pin,
@@ -523,6 +538,24 @@ async fn handle_clients_list(ctx: &ConsoleContext) -> HttpResponse {
         "active_session": active_session,
         "static_pin_configured": ctx.server_state.config.static_pin.is_some(),
         "pairing_timeout_secs": ctx.server_state.config.pairing_timeout_secs,
+        "connection": {
+            "hostname": ctx.server_state.config.hostname,
+            "lan_ip": ctx.server_state.advertise_ip.to_string(),
+            "tailscale_ip": tailscale_ip,
+            "wan_ip": if upnp.state == "mapped" { upnp.wan_ip } else { None },
+            "port_offset": ctx.server_state.config.port_offset,
+            "mdns_enabled": ctx.server_state.config.mdns_enabled,
+            "ports": {
+                "http": ports.http,
+                "https": ports.https,
+                "rtsp": ports.rtsp,
+                "rtsp_udp": ports.rtsp_udp,
+                "video": ports.video,
+                "control": ports.control,
+                "audio": ports.audio,
+                "web_console": ctx.server_state.config.web_console.port,
+            },
+        },
     }))
 }
 

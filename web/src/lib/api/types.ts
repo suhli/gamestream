@@ -82,6 +82,25 @@ export interface PairedClientItem {
   last_connected_at_unix: number | null;
 }
 
+export interface ConnectionEndpoints {
+  hostname: string;
+  lan_ip: string;
+  tailscale_ip: string | null;
+  wan_ip: string | null;
+  port_offset: number;
+  mdns_enabled: boolean;
+  ports: {
+    http: number;
+    https: number;
+    rtsp: number;
+    rtsp_udp: number | null;
+    video: number;
+    control: number;
+    audio: number;
+    web_console: number;
+  };
+}
+
 export interface ClientsResponse {
   clients: PairedClientItem[];
   pending_pin_request: PendingPinRequestInfo | null;
@@ -89,6 +108,7 @@ export interface ClientsResponse {
   active_session: ActiveSessionDetails | null;
   static_pin_configured: boolean;
   pairing_timeout_secs: number;
+  connection: ConnectionEndpoints;
 }
 
 export type Esp32OnlineState = 'online' | 'offline' | 'discovering' | 'unpaired' | 'unavailable';

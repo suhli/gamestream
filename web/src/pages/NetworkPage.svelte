@@ -237,17 +237,36 @@
             <dt class="text-[var(--fg-muted)]">mDNS Discovery</dt>
             <dd class="font-mono">{data.lan.mdns_enabled ? 'enabled' : 'disabled'}</dd>
           </div>
-          <div class="flex justify-between">
-            <dt class="text-[var(--fg-muted)]">TCP Ports (HTTP/HTTPS/RTSP)</dt>
-            <dd class="font-mono">
-              {data.lan.ports.http} / {data.lan.ports.https} / {data.lan.ports.rtsp}
-            </dd>
-          </div>
-          <div class="flex justify-between">
-            <dt class="text-[var(--fg-muted)]">UDP Ports (Vid/Ctrl/Aud)</dt>
-            <dd class="font-mono">
-              {data.lan.ports.video} / {data.lan.ports.control} / {data.lan.ports.audio}
-            </dd>
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] p-2.5">
+            <div class="mb-1.5 text-[11px] font-medium text-[var(--fg-muted)]">
+              Effective Listening Ports
+            </div>
+            <div class="grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px]">
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">HTTP (Pairing)</span>
+                <span class="font-semibold text-sky-600 dark:text-sky-400">TCP {data.lan.ports.http}</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">HTTPS (mTLS)</span>
+                <span>TCP {data.lan.ports.https}</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">RTSP</span>
+                <span>{data.lan.ports.rtsp_udp ? 'TCP/UDP' : 'TCP'} {data.lan.ports.rtsp}</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">Video</span>
+                <span>UDP {data.lan.ports.video}</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">Control</span>
+                <span>UDP {data.lan.ports.control}</span>
+              </div>
+              <div class="flex justify-between">
+                <span class="text-[var(--fg-muted)]">Audio</span>
+                <span>UDP {data.lan.ports.audio}</span>
+              </div>
+            </div>
           </div>
           <div class="flex justify-between border-t border-[var(--border)] pt-2">
             <dt class="text-[var(--fg-muted)]">UPnP IGD State</dt>

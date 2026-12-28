@@ -7,7 +7,7 @@
   import Badge from '../lib/components/ui/Badge.svelte';
   import Button from '../lib/components/ui/Button.svelte';
   import ConfirmDialog from '../lib/components/ui/ConfirmDialog.svelte';
-  import { KeyRound, RefreshCw, Shield, Trash2, XCircle, Zap } from 'lucide-svelte';
+  import { Copy, KeyRound, RefreshCw, Shield, Trash2, XCircle, Zap } from 'lucide-svelte';
 
   let data = $state<ClientsResponse | null>(null);
   let loading = $state(true);
@@ -29,6 +29,20 @@
       ? appStore.liveState.active_session
       : (data?.active_session ?? null)
   );
+  const conn = $derived(data?.connection ?? null);
+  const pairingTargets = $derived.by(() => {
+    if (!conn) return [];
+    const list: { label: 'LAN' | 'Tailscale' | 'UPnP WAN'; hostPort: string }[] = [
+      { label: 'LAN', hostPort: `${conn.lan_ip}:${conn.ports.http}` },
+    ];
+    if (conn.tailscale_ip) {
+      list.push({ label: 'Tailscale', hostPort: `${conn.tailscale_ip}:${conn.ports.http}` });
+    }
+    if (conn.wan_ip) {
+      list.push({ label: 'UPnP WAN', hostPort: `${conn.wan_ip}:${conn.ports.http}` });
+    }
+    return list;
+  });
 
   async function load() {
     try {
@@ -137,6 +151,15 @@
     }
   }
 
+  async function copyText(val: string) {
+    try {
+      await navigator.clipboard.writeText(val);
+      appStore.toast(`${appStore.t.common.copied}: ${val}`, 'success');
+    } catch {
+      appStore.toast(val, 'info');
+    }
+  }
+
   onMount(() => {
     void load();
   });
@@ -184,6 +207,96 @@
       {/if}
     </form>
   </Card>
+
+  <!-- Pairing Addresses & Effective Listening Port List -->
+  {#if conn}
+    <Card
+      title={appStore.t.clients.portsTitle}
+      subtitle={`${appStore.t.clients.portsSubtitle} · ${conn.hostname}${conn.port_offset > 0 ? ` (port_offset +${conn.port_offset})` : ''}`}
+    >
+      <!-- Ready-to-copy Moonlight host addresses -->
+      <div class="mb-4">
+        <div class="mb-2 text-xs font-medium text-[var(--fg-muted)]">
+          {appStore.t.clients.pairingAddrLabel}
+        </div>
+        <div class="flex flex-wrap gap-2">
+          {#each pairingTargets as target (`${target.label}-${target.hostPort}`)}
+            <button
+              type="button"
+              onclick={() => copyText(target.hostPort)}
+              class="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs transition-colors hover:border-sky-500/60"
+            >
+              <Badge tone={target.label === 'LAN' ? 'success' : target.label === 'Tailscale' ? 'info' : 'warn'}>
+                {target.label}
+              </Badge>
+              <span class="font-mono font-semibold">{target.hostPort}</span>
+              <Copy class="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <!-- Full effective port list -->
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs">
+          <thead class="border-b border-[var(--border)] text-[var(--fg-muted)]">
+            <tr>
+              <th class="pb-2 pr-4 font-medium">Service</th>
+              <th class="pb-2 pr-4 font-medium">Protocol</th>
+              <th class="pb-2 pr-4 font-medium">Port</th>
+              <th class="pb-2 font-medium">Purpose</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-[var(--border)]">
+            <tr>
+              <td class="py-2 pr-4 font-medium">GameStream HTTP</td>
+              <td class="py-2 pr-4 font-mono">TCP</td>
+              <td class="py-2 pr-4 font-mono font-semibold text-sky-600 dark:text-sky-400">{conn.ports.http}</td>
+              <td class="py-2">
+                <Badge tone="info">{appStore.t.clients.pairingPortBadge}</Badge>
+              </td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">GameStream HTTPS (mTLS)</td>
+              <td class="py-2 pr-4 font-mono">TCP</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.https}</td>
+              <td class="py-2 text-[var(--fg-muted)]">Paired client control &amp; app launch</td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">RTSP Negotiation</td>
+              <td class="py-2 pr-4 font-mono">{conn.ports.rtsp_udp ? 'TCP / UDP' : 'TCP'}</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.rtsp}</td>
+              <td class="py-2 text-[var(--fg-muted)]">Session DESCRIBE / SETUP / ANNOUNCE / PLAY</td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">Video Stream</td>
+              <td class="py-2 pr-4 font-mono">UDP</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.video}</td>
+              <td class="py-2 text-[var(--fg-muted)]">H.264 / H.265 RTP + FEC video packets</td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">Control &amp; Gamepad</td>
+              <td class="py-2 pr-4 font-mono">UDP</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.control}</td>
+              <td class="py-2 text-[var(--fg-muted)]">ENet controller input &amp; IDR / keepalive</td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">Audio Stream</td>
+              <td class="py-2 pr-4 font-mono">UDP</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.audio}</td>
+              <td class="py-2 text-[var(--fg-muted)]">Opus RTP + FEC audio packets</td>
+            </tr>
+            <tr>
+              <td class="py-2 pr-4 font-medium">Web Console</td>
+              <td class="py-2 pr-4 font-mono">TCP</td>
+              <td class="py-2 pr-4 font-mono font-semibold">{conn.ports.web_console}</td>
+              <td class="py-2 text-[var(--fg-muted)]">Management UI (LAN / Tailscale only, never UPnP)</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  {/if}
 
   <!-- Active Session -->
   <Card title={appStore.t.clients.activeSessionTitle}>

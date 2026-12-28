@@ -12,6 +12,7 @@
     Square,
     Pause,
     Maximize2,
+    Minimize2,
     Volume2,
     VolumeX,
     RotateCw,
@@ -31,6 +32,9 @@
   let showController = $state(true);
   let keyboardEnabled = $state(false);
   let wsConnected = $state(false);
+  let isFullscreen = $state(false);
+  let pseudoFullscreen = $state(false);
+  let needsManualPlay = $state(false);
   let playerState = $state<'idle' | 'connecting' | 'playing' | 'error' | 'unsupported'>('idle');
   let errorText = $state<string | null>(null);
   let noticeText = $state<string | null>(null);
@@ -75,12 +79,28 @@
     }
   }
 
-  function getMediaSourceCtor(): typeof MediaSource | null {
+  function resolveMediaSource(): { ctor: typeof MediaSource; managed: boolean } | null {
     const w = window as unknown as {
       ManagedMediaSource?: typeof MediaSource;
       MediaSource?: typeof MediaSource;
     };
-    return w.MediaSource ?? w.ManagedMediaSource ?? null;
+    if (w.MediaSource) return { ctor: w.MediaSource, managed: false };
+    if (w.ManagedMediaSource) return { ctor: w.ManagedMediaSource, managed: true };
+    return null;
+  }
+
+  function tryPlayVideo() {
+    if (!videoEl || paused || disposed || !active) return;
+    const p = videoEl.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        needsManualPlay = false;
+      }).catch(() => {
+        if (!paused && active && !disposed) {
+          needsManualPlay = true;
+        }
+      });
+    }
   }
 
   function cleanupMedia() {
@@ -141,15 +161,18 @@
     if (videoEl) {
       videoEl.muted = true;
       videoEl.pause();
+      videoEl.srcObject = null;
       videoEl.removeAttribute('src');
       videoEl.load();
     }
     if (audioEl) {
       audioEl.muted = true;
       audioEl.pause();
+      audioEl.srcObject = null;
       audioEl.removeAttribute('src');
       audioEl.load();
     }
+    needsManualPlay = false;
     if (videoObjUrl) {
       URL.revokeObjectURL(videoObjUrl);
       videoObjUrl = null;
@@ -297,8 +320,8 @@
   }
 
   function setupVideoMse(mime: string, initData: Uint8Array) {
-    const MS = getMediaSourceCtor();
-    if (!MS || !MS.isTypeSupported(mime)) {
+    const resolved = resolveMediaSource();
+    if (!resolved || !resolved.ctor.isTypeSupported(mime)) {
       playerState = 'unsupported';
       errorText = mime.includes('hvc1')
         ? appStore.t.hdmi.hevcUnsupported
@@ -306,12 +329,15 @@
       return;
     }
     if (!videoEl) return;
-    if (videoObjUrl) URL.revokeObjectURL(videoObjUrl);
+    if (videoObjUrl) {
+      URL.revokeObjectURL(videoObjUrl);
+      videoObjUrl = null;
+    }
+    videoEl.srcObject = null;
+    videoEl.removeAttribute('src');
     videoQueue = [initData];
     videoSb = null;
-    videoMs = new MS();
-    videoObjUrl = URL.createObjectURL(videoMs);
-    videoEl.src = videoObjUrl;
+    videoMs = new resolved.ctor();
 
     videoMs.addEventListener(
       'sourceopen',
@@ -319,10 +345,26 @@
         if (disposed || !active || !videoMs || videoMs.readyState !== 'open') return;
         try {
           videoSb = videoMs.addSourceBuffer(mime);
-          videoSb.mode = 'segments';
-          videoSb.addEventListener('updateend', flushVideoQueue);
+          try {
+            videoSb.mode = 'segments';
+          } catch {
+            // Some mobile browsers expose read-only mode defaulting to segments
+          }
+          videoSb.addEventListener('updateend', () => {
+            if (videoEl && videoSb && videoSb.buffered.length > 0 && !paused) {
+              const start = videoSb.buffered.start(0);
+              const end = videoSb.buffered.end(videoSb.buffered.length - 1);
+              if (videoEl.currentTime < start) {
+                videoEl.currentTime = Math.max(start, end - 0.05);
+              }
+              if (videoEl.paused) {
+                tryPlayVideo();
+              }
+            }
+            flushVideoQueue();
+          });
           flushVideoQueue();
-          void videoEl?.play().catch(() => {});
+          tryPlayVideo();
         } catch (err) {
           playerState = 'error';
           errorText = String(err);
@@ -330,6 +372,15 @@
       },
       { once: true }
     );
+
+    if (resolved.managed) {
+      // iOS 17.1+ ManagedMediaSource requires disableRemotePlayback=true and srcObject assignment
+      videoEl.disableRemotePlayback = true;
+      videoEl.srcObject = videoMs as unknown as MediaProvider;
+    } else {
+      videoObjUrl = URL.createObjectURL(videoMs);
+      videoEl.src = videoObjUrl;
+    }
   }
 
   function enqueueVideoSegment(seg: Uint8Array) {
@@ -362,14 +413,17 @@
   }
 
   function setupAudioMse(mime: string, initData: Uint8Array) {
-    const MS = getMediaSourceCtor();
-    if (!MS || !MS.isTypeSupported(mime) || !audioEl) return;
-    if (audioObjUrl) URL.revokeObjectURL(audioObjUrl);
+    const resolved = resolveMediaSource();
+    if (!resolved || !resolved.ctor.isTypeSupported(mime) || !audioEl) return;
+    if (audioObjUrl) {
+      URL.revokeObjectURL(audioObjUrl);
+      audioObjUrl = null;
+    }
+    audioEl.srcObject = null;
+    audioEl.removeAttribute('src');
     audioQueue = [initData];
     audioSb = null;
-    audioMs = new MS();
-    audioObjUrl = URL.createObjectURL(audioMs);
-    audioEl.src = audioObjUrl;
+    audioMs = new resolved.ctor();
     audioMs.addEventListener(
       'sourceopen',
       () => {
@@ -385,6 +439,13 @@
       },
       { once: true }
     );
+    if (resolved.managed) {
+      audioEl.disableRemotePlayback = true;
+      audioEl.srcObject = audioMs as unknown as MediaProvider;
+    } else {
+      audioObjUrl = URL.createObjectURL(audioMs);
+      audioEl.src = audioObjUrl;
+    }
   }
 
   function enqueueAudioSegment(seg: Uint8Array) {
@@ -424,10 +485,56 @@
 
   function toggleFullscreen() {
     if (!playerContainer) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void playerContainer.requestFullscreen();
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const el = playerContainer as HTMLDivElement & {
+      webkitRequestFullscreen?: () => Promise<void> | void;
+    };
+
+    if (pseudoFullscreen) {
+      pseudoFullscreen = false;
+      isFullscreen = false;
+      return;
+    }
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      if (typeof doc.exitFullscreen === 'function') {
+        void doc.exitFullscreen().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === 'function') {
+        void doc.webkitExitFullscreen();
+      }
+      return;
+    }
+
+    // Native Fullscreen API (Desktop / Android Chrome / iPadOS) with viewport fullscreen fallback for iPhone Safari
+    const req =
+      typeof el.requestFullscreen === 'function'
+        ? () => el.requestFullscreen()
+        : typeof el.webkitRequestFullscreen === 'function'
+          ? () => Promise.resolve(el.webkitRequestFullscreen!())
+          : null;
+
+    if (!req) {
+      pseudoFullscreen = true;
+      isFullscreen = true;
+      return;
+    }
+    Promise.resolve(req()).catch(() => {
+      pseudoFullscreen = true;
+      isFullscreen = true;
+    });
+  }
+
+  function handleFullscreenChange() {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    isFullscreen = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement) || pseudoFullscreen;
+  }
+
+  function handleGlobalKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && pseudoFullscreen) {
+      pseudoFullscreen = false;
+      isFullscreen = false;
     }
   }
 
@@ -491,18 +598,27 @@
   });
 
   onMount(() => {
+    videoEl?.setAttribute('webkit-playsinline', 'true');
     void refreshStatus();
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('keydown', handleGlobalKeyDown);
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
   });
 
   // Guaranteed resource cleanup when leaving HDMI Preview page!
   onDestroy(() => {
     disposed = true;
+    pseudoFullscreen = false;
+    isFullscreen = false;
     window.removeEventListener('pagehide', handlePageHide);
     window.removeEventListener('beforeunload', handlePageHide);
+    window.removeEventListener('keydown', handleGlobalKeyDown);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
+    document.removeEventListener('fullscreenchange', handleFullscreenChange);
+    document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
     cleanupMedia();
   });
 </script>
@@ -584,15 +700,22 @@
   <!-- Video Stage -->
   <div
     bind:this={playerContainer}
-    class="overflow-hidden rounded-xl border border-[var(--border)] bg-black shadow-sm"
+    class={pseudoFullscreen
+      ? 'fixed inset-0 z-50 flex h-[100dvh] w-screen flex-col overflow-hidden bg-black'
+      : 'overflow-hidden rounded-xl border border-[var(--border)] bg-black shadow-sm'}
   >
-    <div class="relative aspect-video w-full bg-slate-950">
+    <div
+      class="relative w-full bg-slate-950 {pseudoFullscreen || isFullscreen
+        ? 'flex-1 min-h-0'
+        : 'aspect-video'}"
+    >
       <!-- svelte-ignore a11y_media_has_caption -->
       <video
         bind:this={videoEl}
         muted
         playsinline
         autoplay
+        disableRemotePlayback
         class="h-full w-full object-contain {active && playerState === 'playing' ? '' : 'opacity-20'}"
       ></video>
       <audio bind:this={audioEl} class="hidden"></audio>
@@ -614,6 +737,13 @@
             <Button variant="outline" size="sm" onclick={stopPreview}>{appStore.t.hdmi.stopPreview}</Button>
           </div>
         </div>
+      {:else if needsManualPlay}
+        <div class="absolute inset-0 flex flex-col items-center justify-center bg-black/50 p-6 text-center text-slate-100">
+          <Button variant="primary" onclick={tryPlayVideo}>
+            <Play class="h-4 w-4" />
+            {appStore.t.hdmi.tapToPlay}
+          </Button>
+        </div>
       {/if}
 
       {#if noticeText}
@@ -624,7 +754,11 @@
     </div>
 
     <!-- Player control bar + live stats -->
-    <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200">
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-200 {pseudoFullscreen
+        ? 'pb-[max(0.5rem,env(safe-area-inset-bottom))]'
+        : ''}"
+    >
       <div class="flex items-center gap-2">
         {#if active}
           <Button variant="ghost" size="sm" onclick={togglePause}>
@@ -642,7 +776,11 @@
             {/if}
           </Button>
           <Button variant="ghost" size="sm" onclick={toggleFullscreen}>
-            <Maximize2 class="h-3.5 w-3.5" /> {appStore.t.hdmi.fullscreen}
+            {#if isFullscreen}
+              <Minimize2 class="h-3.5 w-3.5" /> {appStore.t.hdmi.exitFullscreen}
+            {:else}
+              <Maximize2 class="h-3.5 w-3.5" /> {appStore.t.hdmi.fullscreen}
+            {/if}
           </Button>
         {/if}
         <Button
