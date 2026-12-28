@@ -6,8 +6,8 @@
 # sleeping Nintendo Switch 2 over BLE, plus direct USB HID gamepad injection once awake.
 #
 # Usage:
-#   ./wake              # Trigger BLE wake via paired ESP32 (falls back to USB HOME if unpaired)
-#   ./wake ble          # Trigger BLE wake via paired ESP32 and wait for Switch 2 USB UDC wake
+#   ./wake              # Trigger BLE wake via paired ESP32 (auto-rediscovers IP on timeout)
+#   ./wake ble [--wait] # Trigger BLE wake via paired ESP32 (optional wait for Switch 2 USB UDC)
 #   ./wake pair [ip]    # Discover ESP32 UDP broadcast on LAN (or use explicit IP) and pair
 #   ./wake learn        # Enter ESP32 BLE learn mode to capture paired Joy-Con 2 / Pro 2 HOME packet
 #   ./wake unpair       # Unpair ESP32 waker cleanly
@@ -75,22 +75,170 @@ load_waker_conf() {
     return 1
 }
 
+save_waker_conf() {
+    s_id="$1"
+    s_host="$2"
+    s_port="$3"
+    s_token="$4"
+    mkdir -p "$(dirname "$WAKER_CONF")"
+    umask 077
+    {
+        printf 'WAKER_ID=%s\n' "$s_id"
+        printf 'WAKER_HOST=%s\n' "$s_host"
+        printf 'WAKER_PORT=%s\n' "$s_port"
+        printf 'WAKER_TOKEN=%s\n' "$s_token"
+    } > "${WAKER_CONF}.tmp"
+    chmod 0600 "${WAKER_CONF}.tmp"
+    mv -f "${WAKER_CONF}.tmp" "$WAKER_CONF"
+    sync
+}
+
+detect_lan_broadcasts() {
+    # Emit directed subnet broadcast(s) on non-loopback/non-tailscale IPv4 interfaces first,
+    # followed by limited broadcast 255.255.255.255.
+    if [ -n "${WAKE_DISCOVERY_BROADCASTS:-}" ]; then
+        printf '%s\n' $WAKE_DISCOVERY_BROADCASTS
+        return 0
+    fi
+    if command -v ip >/dev/null 2>&1; then
+        ip -4 addr show up 2>/dev/null | awk '
+            /^[0-9]+:/ {
+                iface = $2; sub(/:$/, "", iface);
+                skip = (iface == "lo" || iface ~ /^tailscale/);
+                next
+            }
+            !skip && /inet / && /brd / {
+                for (i = 1; i <= NF; i++) {
+                    if ($i == "brd" && (i + 1) <= NF) {
+                        print $(i + 1)
+                        break
+                    }
+                }
+            }
+        ' | awk '!seen[$0]++'
+    fi
+    echo "255.255.255.255"
+}
+
+beacon_matches() {
+    b_line="$1"
+    b_expected_id="${2:-}"
+    case "$b_line" in
+        *'"service":"gamestream-ns2-waker"'*) ;;
+        *) return 1 ;;
+    esac
+    if [ -n "$b_expected_id" ] && [ "$b_expected_id" != "manual" ]; then
+        b_id="$(json_extract_str "$b_line" "id")"
+        [ "$b_id" = "$b_expected_id" ] || return 1
+    fi
+    b_ip="$(json_extract_str "$b_line" "ip")"
+    [ -n "$b_ip" ] || return 1
+    return 0
+}
+
 discover_esp32_beacon() {
+    expected_id="${1:-}"
+    wait_secs="${2:-12}"
+
     if ! command -v socat >/dev/null 2>&1; then
         echo "ERROR: socat not installed; pass ESP32 IP manually: $0 pair <ESP32_IP>" >&2
         return 1
     fi
-    echo "Listening for ESP32 BLE Waker broadcast on UDP ${DISCOVERY_UDP_PORT} (up to 12s)..." >&2
-    # Send an active broadcast probe too in case ESP32 is already in slower beacon interval
-    printf 'DISCOVER_NS2_WAKER' | timeout 1 socat -T 1 - "UDP4-DATAGRAM:255.255.255.255:${DISCOVERY_UDP_PORT},broadcast" >/dev/null 2>&1 || true
 
-    line="$(timeout 12 socat -u "UDP4-RECV:${DISCOVERY_UDP_PORT},reuseaddr" STDOUT 2>/dev/null | grep -m 1 'gamestream-ns2-waker' || true)"
-    if [ -z "$line" ]; then
-        echo "ERROR: No ESP32 BLE Waker broadcast received within 12s." >&2
-        echo "Check ESP32 Wi-Fi connection, or pass IP directly: $0 pair <ESP32_IP>" >&2
+    if [ -n "$expected_id" ] && [ "$expected_id" != "manual" ]; then
+        echo "Probing LAN for paired ESP32 BLE Waker (id=${expected_id}) on UDP ${DISCOVERY_UDP_PORT}..." >&2
+    else
+        echo "Listening for ESP32 BLE Waker broadcast on UDP ${DISCOVERY_UDP_PORT} (up to ${wait_secs}s)..." >&2
+    fi
+
+    # 1. Fast active UDP probe-and-reply (works immediately with both old and new ESP32 firmware,
+    #    even when ESP32 replies unicast to the probe's ephemeral source port without trailing \n).
+    for brd in $(detect_lan_broadcasts); do
+        reply="$(printf 'DISCOVER_NS2_WAKER' | timeout 2 socat -t 1 -T 1 STDIO "UDP4-DATAGRAM:${brd}:${DISCOVERY_UDP_PORT},broadcast" 2>/dev/null | tr '\r\n' '  ' || true)"
+        if [ -n "$reply" ] && beacon_matches "$reply" "$expected_id"; then
+            printf '%s\n' "$reply"
+            return 0
+        fi
+    done
+
+    # 2. Passive broadcast listener (catches periodic 2s/10s beacons and port-47995 replies).
+    #    UDP4-RECVFROM + fork + SYSTEM:'cat; echo' frames each datagram as its own line so
+    #    matching returns immediately even on firmware that omits a trailing newline.
+    tmp_fifo="/tmp/gs-wake-disc.$$"
+    rm -f "$tmp_fifo"
+    mkfifo "$tmp_fifo" 2>/dev/null || tmp_fifo=""
+
+    found=""
+    if [ -n "$tmp_fifo" ]; then
+        (
+            timeout "$wait_secs" socat -u "UDP4-RECVFROM:${DISCOVERY_UDP_PORT},reuseaddr,fork" "SYSTEM:cat; echo" >"$tmp_fifo" 2>/dev/null || true
+        ) &
+        listen_pid=$!
+
+        # Send active probes while listener is already bound
+        (
+            sleep 0.3
+            for brd in $(detect_lan_broadcasts); do
+                printf 'DISCOVER_NS2_WAKER' | timeout 1 socat -T 0.5 - "UDP4-DATAGRAM:${brd}:${DISCOVERY_UDP_PORT},broadcast" >/dev/null 2>&1 || true
+            done
+        ) &
+        probe_pid=$!
+
+        while IFS= read -r line; do
+            if beacon_matches "$line" "$expected_id"; then
+                found="$line"
+                break
+            fi
+        done < "$tmp_fifo"
+
+        kill "$listen_pid" "$probe_pid" 2>/dev/null || true
+        wait "$listen_pid" "$probe_pid" 2>/dev/null || true
+        rm -f "$tmp_fifo"
+    else
+        found="$(timeout "$wait_secs" socat -u "UDP4-RECVFROM:${DISCOVERY_UDP_PORT},reuseaddr,fork" "SYSTEM:cat; echo" 2>/dev/null | grep -m 1 '"service":"gamestream-ns2-waker"' || true)"
+        if [ -n "$found" ] && ! beacon_matches "$found" "$expected_id"; then
+            found=""
+        fi
+    fi
+
+    if [ -z "$found" ]; then
+        echo "ERROR: No matching ESP32 BLE Waker broadcast received within ${wait_secs}s." >&2
         return 1
     fi
-    printf '%s\n' "$line"
+    printf '%s\n' "$found"
+    return 0
+}
+
+rediscover_paired_waker() {
+    wait_secs="${1:-12}"
+    beacon="$(discover_esp32_beacon "$WAKER_ID" "$wait_secs")" || return 1
+    new_ip="$(json_extract_str "$beacon" "ip")"
+    new_port="$(json_extract_val "$beacon" "port")"
+    new_id="$(json_extract_str "$beacon" "id")"
+    [ -n "$new_port" ] || new_port="80"
+    [ -n "$new_id" ] || new_id="$WAKER_ID"
+    if [ -z "$new_ip" ]; then
+        return 1
+    fi
+
+    if [ "$new_ip" != "$WAKER_HOST" ] || [ "$new_port" != "$WAKER_PORT" ] || [ "$new_id" != "$WAKER_ID" ]; then
+        echo "Rediscovered paired ESP32 (${new_id}): ${WAKER_HOST}:${WAKER_PORT} -> ${new_ip}:${new_port}; updating ${WAKER_CONF}." >&2
+        WAKER_ID="$new_id"
+        WAKER_HOST="$new_ip"
+        WAKER_PORT="$new_port"
+        save_waker_conf "$WAKER_ID" "$WAKER_HOST" "$WAKER_PORT" "$WAKER_TOKEN"
+    else
+        echo "Rediscovered paired ESP32 at existing address ${WAKER_HOST}:${WAKER_PORT}." >&2
+    fi
+    return 0
+}
+
+# Return 0 only for curl transport/connect/timeout errors (never HTTP 401/409 auth/state errors).
+is_curl_connect_failure() {
+    case "$1" in
+        6|7|28|52|56) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 cmd_pair() {
@@ -100,7 +248,10 @@ cmd_pair() {
         port="80"
         dev_id="manual"
     else
-        beacon="$(discover_esp32_beacon)" || exit 1
+        beacon="$(discover_esp32_beacon "" 12)" || {
+            echo "Check ESP32 Wi-Fi connection, or pass IP directly: $0 pair <ESP32_IP>" >&2
+            exit 1
+        }
         ip="$(json_extract_str "$beacon" "ip")"
         port="$(json_extract_val "$beacon" "port")"
         dev_id="$(json_extract_str "$beacon" "id")"
@@ -130,17 +281,7 @@ cmd_pair() {
     [ -n "$dev_id_resp" ] && dev_id="$dev_id_resp"
     learned="$(json_extract_val "$resp" "learned")"
 
-    mkdir -p "$(dirname "$WAKER_CONF")"
-    umask 077
-    {
-        printf 'WAKER_ID=%s\n' "$dev_id"
-        printf 'WAKER_HOST=%s\n' "$ip"
-        printf 'WAKER_PORT=%s\n' "$port"
-        printf 'WAKER_TOKEN=%s\n' "$token"
-    } > "${WAKER_CONF}.tmp"
-    chmod 0600 "${WAKER_CONF}.tmp"
-    mv -f "${WAKER_CONF}.tmp" "$WAKER_CONF"
-    sync
+    save_waker_conf "$dev_id" "$ip" "$port" "$token"
 
     echo "Paired successfully with ESP32 BLE Waker!"
     echo "  Device ID : ${dev_id}"
@@ -171,12 +312,25 @@ cmd_learn() {
         exit 1
     fi
     echo "Starting BLE learn mode on ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
+    rc=0
     curl -fsS --connect-timeout 3 --max-time 6 -X POST \
         -H "X-Wake-Token: ${WAKER_TOKEN}" \
-        "http://${WAKER_HOST}:${WAKER_PORT}/learn?seconds=30" >/dev/null || {
-        echo "ERROR: Failed to trigger /learn on http://${WAKER_HOST}:${WAKER_PORT}" >&2
-        exit 1
-    }
+        "http://${WAKER_HOST}:${WAKER_PORT}/learn?seconds=30" >/dev/null || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if is_curl_connect_failure "$rc" && rediscover_paired_waker 12; then
+            echo "Retrying /learn on ${WAKER_HOST}:${WAKER_PORT}..."
+            curl -fsS --connect-timeout 3 --max-time 6 -X POST \
+                -H "X-Wake-Token: ${WAKER_TOKEN}" \
+                "http://${WAKER_HOST}:${WAKER_PORT}/learn?seconds=30" >/dev/null || {
+                echo "ERROR: Failed to trigger /learn on http://${WAKER_HOST}:${WAKER_PORT}" >&2
+                exit 1
+            }
+        else
+            echo "ERROR: Failed to trigger /learn on http://${WAKER_HOST}:${WAKER_PORT}" >&2
+            exit 1
+        fi
+    fi
+
     echo ">>> 请在 30 秒内按一下已配对这台 NS2 的 Joy-Con 2 或 Pro 2 手柄的 HOME 键 <<<"
     i=0
     while [ "$i" -lt 35 ]; do
@@ -224,13 +378,28 @@ cmd_ble_wake() {
     sync
 
     echo "Sending BLE wake command to ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
+    rc=0
     resp="$(curl -fsS --connect-timeout 3 --max-time 6 -X POST \
         -H "X-Wake-Token: ${WAKER_TOKEN}" \
-        "http://${WAKER_HOST}:${WAKER_PORT}/wake" 2>&1)" || {
+        "http://${WAKER_HOST}:${WAKER_PORT}/wake" 2>&1)" || rc=$?
+
+    if [ "$rc" -ne 0 ] && is_curl_connect_failure "$rc"; then
+        echo "ESP32 unreachable at ${WAKER_HOST}:${WAKER_PORT} (curl exit ${rc}); attempting UDP auto-rediscovery..." >&2
+        if rediscover_paired_waker 12; then
+            echo "Retrying BLE wake command on ESP32 (${WAKER_HOST}:${WAKER_PORT})..."
+            rc=0
+            resp="$(curl -fsS --connect-timeout 3 --max-time 6 -X POST \
+                -H "X-Wake-Token: ${WAKER_TOKEN}" \
+                "http://${WAKER_HOST}:${WAKER_PORT}/wake" 2>&1)" || rc=$?
+        fi
+    fi
+
+    if [ "$rc" -ne 0 ]; then
         rm -f "$WAKE_PENDING_MARKER"
         echo "ERROR: BLE wake request failed: ${resp}" >&2
         exit 1
-    }
+    fi
+
     cmac="$(json_extract_str "$resp" "controller_mac")"
     echo "Wake command accepted! ESP32 is broadcasting Switch 2 BLE wake burst (MAC=${cmac})."
 
@@ -260,13 +429,18 @@ show_status() {
         echo "HID    : missing (${HIDG_DEV})"
     fi
     if load_waker_conf; then
-        echo "Waker  : paired (${WAKER_ID} @ http://${WAKER_HOST}:${WAKER_PORT})"
         st="$(curl -fsS --connect-timeout 2 --max-time 3 "http://${WAKER_HOST}:${WAKER_PORT}/status" 2>/dev/null || true)"
+        if [ -z "$st" ]; then
+            if rediscover_paired_waker 4 >/dev/null 2>&1; then
+                st="$(curl -fsS --connect-timeout 2 --max-time 3 "http://${WAKER_HOST}:${WAKER_PORT}/status" 2>/dev/null || true)"
+            fi
+        fi
+        echo "Waker  : paired (${WAKER_ID} @ http://${WAKER_HOST}:${WAKER_PORT})"
         if [ -n "$st" ]; then
             echo "  Online   : yes (rssi=$(json_extract_val "$st" "rssi") dBm)"
             echo "  Learned  : $(json_extract_val "$st" "learned") (ctrl=$(json_extract_str "$st" "controller_mac"), active_bt=$(json_extract_str "$st" "bt_mac_active"))"
         else
-            echo "  Online   : unreachable"
+            echo "  Online   : unreachable (not responding on ${WAKER_HOST}:${WAKER_PORT} or UDP ${DISCOVERY_UDP_PORT})"
         fi
     else
         echo "Waker  : not paired (run '$0 pair')"

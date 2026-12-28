@@ -30,6 +30,8 @@ static constexpr uint16_t HTTP_PORT = 80;
 static constexpr uint16_t DISCOVERY_UDP_PORT = 47995;
 static constexpr uint32_t BEACON_INTERVAL_UNPAIRED_MS = 2000;
 static constexpr uint32_t BEACON_INTERVAL_PAIRED_MS = 10000;
+static constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 10000;
+static constexpr uint32_t WIFI_WATCHDOG_REBOOT_MS = 180000;  // 3 min offline -> self-heal reboot
 static constexpr uint32_t DEFAULT_WAKE_DURATION_MS = 1800;
 static constexpr uint32_t DEFAULT_LEARN_DURATION_SECS = 30;
 
@@ -62,6 +64,9 @@ static uint32_t g_learn_stop_at_ms = 0;
 static uint32_t g_reboot_at_ms = 0;
 static uint32_t g_last_beacon_ms = 0;
 static uint32_t g_last_wifi_retry_ms = 0;
+static uint32_t g_wifi_down_since_ms = 0;
+static bool g_net_services_started = false;
+static IPAddress g_last_local_ip(0, 0, 0, 0);
 
 static String format_mac(const uint8_t mac[6]) {
   char buf[18];
@@ -292,6 +297,11 @@ static bool init_ble_stack() {
     Serial.println("[BLE] btStartMode(BT_MODE_BLE) failed");
     return false;
   }
+  // Cap BLE TX power right after BT controller enable to reduce current spikes on USB ports
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, ESP_PWR_LVL_P3);
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_P6);
+  esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_SCAN, ESP_PWR_LVL_P3);
+
   esp_err_t err = esp_bluedroid_init();
   if (err != ESP_OK) {
     Serial.printf("[BLE] esp_bluedroid_init failed: %d\n", (int)err);
@@ -414,7 +424,7 @@ static String build_status_json() {
 }
 
 static void send_udp_beacon(const IPAddress &dst_ip, uint16_t dst_port) {
-  if (WiFi.status() != WL_CONNECTED) {
+  if (WiFi.status() != WL_CONNECTED || !g_net_services_started) {
     return;
   }
   String payload = "{";
@@ -424,11 +434,53 @@ static void send_udp_beacon(const IPAddress &dst_ip, uint16_t dst_port) {
   payload += ",\"port\":" + String(HTTP_PORT);
   payload += ",\"paired\":" + String(g_paired ? "true" : "false");
   payload += ",\"learned\":" + String(g_learned ? "true" : "false");
-  payload += "}";
+  payload += "}\n";
 
   udp.beginPacket(dst_ip, dst_port);
   udp.write((const uint8_t *)payload.c_str(), payload.length());
   udp.endPacket();
+}
+
+static void broadcast_udp_beacon() {
+  IPAddress subnet_brd = WiFi.broadcastIP();
+  if (subnet_brd != IPAddress(0, 0, 0, 0) && subnet_brd != IPAddress(255, 255, 255, 255)) {
+    send_udp_beacon(subnet_brd, DISCOVERY_UDP_PORT);
+  }
+  send_udp_beacon(IPAddress(255, 255, 255, 255), DISCOVERY_UDP_PORT);
+}
+
+static void ensure_network_services_started() {
+  IPAddress cur_ip = WiFi.localIP();
+  if (cur_ip == IPAddress(0, 0, 0, 0)) {
+    return;
+  }
+  if (g_net_services_started && cur_ip == g_last_local_ip) {
+    return;
+  }
+
+  g_last_local_ip = cur_ip;
+  g_wifi_down_since_ms = 0;
+
+  MDNS.end();
+  if (MDNS.begin("ns2-waker")) {
+    MDNS.addService("ns2wake", "tcp", HTTP_PORT);
+    Serial.println("[MDNS] Advertising ns2-waker.local (_ns2wake._tcp)");
+  }
+
+  udp.stop();
+  if (udp.begin(DISCOVERY_UDP_PORT)) {
+    g_net_services_started = true;
+    g_last_beacon_ms = millis();
+    Serial.printf("[NET] Ready on IP=%s (brd=%s) RSSI=%d; UDP discovery on :%u\n",
+                  cur_ip.toString().c_str(),
+                  WiFi.broadcastIP().toString().c_str(),
+                  WiFi.RSSI(),
+                  DISCOVERY_UDP_PORT);
+    broadcast_udp_beacon();
+  } else {
+    g_net_services_started = false;
+    Serial.printf("[NET] ERROR: udp.begin(%u) failed\n", DISCOVERY_UDP_PORT);
+  }
 }
 
 static void handle_status() {
@@ -548,30 +600,18 @@ static void handle_wake() {
 }
 
 static void connect_wifi() {
+  WiFi.persistent(false);
+  WiFi.setAutoReconnect(true);
   WiFi.mode(WIFI_STA);
-  // Moderate TX power avoids USB-port brownout spikes during simultaneous BLE+Wi-Fi PHY cal
-  WiFi.setTxPower(WIFI_POWER_15dBm);
+  // Lower Wi-Fi TX power (11 dBm) and skip boot-time active channel scan to minimize
+  // peak current spikes and prevent brownout resets on current-limited PC USB ports.
+  WiFi.setTxPower(WIFI_POWER_11dBm);
   // Restore factory Wi-Fi STA MAC so spoofing BT MAC never changes Wi-Fi MAC / DHCP IP
   esp_wifi_set_mac(WIFI_IF_STA, g_factory_wifi_mac);
   WiFi.setHostname("ns2-waker");
   WiFi.setSleep(false);
 
-  Serial.printf("[WIFI] Scanning 2.4GHz networks for '%s'...\n", WIFI_SSID);
-  int n = WiFi.scanNetworks();
-  bool found = false;
-  for (int i = 0; i < n; ++i) {
-    if (WiFi.SSID(i) == WIFI_SSID) {
-      found = true;
-    }
-    Serial.printf("  [%d] %s (ch=%d, rssi=%d)\n",
-                  i, WiFi.SSID(i).c_str(), WiFi.channel(i), WiFi.RSSI(i));
-  }
-  if (!found) {
-    Serial.printf("[WIFI] WARNING: SSID '%s' not seen in 2.4GHz scan (may be 5GHz-only or hidden); attempting connect anyway.\n",
-                  WIFI_SSID);
-  }
-  WiFi.scanDelete();
-
+  Serial.printf("[WIFI] Connecting directly to '%s' (tx=11dBm)...\n", WIFI_SSID);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   uint32_t start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
@@ -582,14 +622,11 @@ static void connect_wifi() {
   if (WiFi.status() == WL_CONNECTED) {
     Serial.printf("[WIFI] Connected! IP=%s RSSI=%d\n",
                   WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    if (MDNS.begin("ns2-waker")) {
-      MDNS.addService("ns2wake", "tcp", HTTP_PORT);
-      Serial.println("[MDNS] Advertising ns2-waker.local (_ns2wake._tcp)");
-    }
-    udp.begin(DISCOVERY_UDP_PORT);
-    send_udp_beacon(IPAddress(255, 255, 255, 255), DISCOVERY_UDP_PORT);
+    ensure_network_services_started();
   } else {
-    Serial.println("[WIFI] Failed to connect within 20s; will keep retrying.");
+    g_wifi_down_since_ms = millis();
+    g_last_wifi_retry_ms = g_wifi_down_since_ms;
+    Serial.println("[WIFI] Failed to connect within 20s; will retry and auto-start UDP/mDNS once online.");
   }
 }
 
@@ -614,9 +651,14 @@ static void handle_serial_commands() {
 }
 
 void setup() {
+  // Drop CPU from 240 MHz -> 80 MHz before radio init (minimum for Wi-Fi+BLE; cuts active
+  // current draw and prevents BOD brownout loops on weak USB ports / thin cables).
+  setCpuFrequencyMhz(80);
+
   Serial.begin(115200);
-  delay(200);
-  Serial.println("\n=== GameStream ESP32 Switch 2 BLE Waker ===");
+  delay(300);
+  Serial.printf("\n=== GameStream ESP32 Switch 2 BLE Waker (CPU=%u MHz) ===\n",
+                (unsigned)getCpuFrequencyMhz());
 
   esp_efuse_mac_get_default(g_factory_wifi_mac);
   g_device_id = format_mac(g_factory_wifi_mac);
@@ -625,9 +667,9 @@ void setup() {
                 g_device_id.c_str(), g_paired ? 1 : 0, g_learned ? 1 : 0);
 
   // Initialize BLE BEFORE Wi-Fi so esp_base_mac_addr_set applies cleanly to BT,
-  // while Wi-Fi explicitly restores factory STA MAC in connect_wifi().
+  // with a 500ms settling gap so BLE & Wi-Fi PHY calibration spikes do not overlap.
   init_ble_stack();
-  delay(250);
+  delay(500);
   connect_wifi();
 
   const char *hdr_keys[] = {"X-Wake-Token"};
@@ -676,31 +718,65 @@ void loop() {
     g_waking = false;
   }
 
-  // Handle incoming UDP discovery probe packets ("DISCOVER_NS2_WAKER")
-  int pkt_len = udp.parsePacket();
-  if (pkt_len > 0) {
-    char buf[64];
-    int n = udp.read(buf, sizeof(buf) - 1);
-    if (n > 0) {
-      buf[n] = '\0';
-      if (strstr(buf, "DISCOVER") != nullptr) {
-        send_udp_beacon(udp.remoteIP(), udp.remotePort());
+  if (WiFi.status() == WL_CONNECTED) {
+    // Handles delayed first connect, Wi-Fi reconnect, and DHCP IP changes automatically.
+    ensure_network_services_started();
+
+    // Handle incoming UDP discovery probe packets ("DISCOVER_NS2_WAKER")
+    if (g_net_services_started) {
+      int pkt_len = udp.parsePacket();
+      if (pkt_len > 0) {
+        char buf[64];
+        int n = udp.read(buf, sizeof(buf) - 1);
+        if (n > 0) {
+          buf[n] = '\0';
+          if (strstr(buf, "DISCOVER") != nullptr) {
+            IPAddress rip = udp.remoteIP();
+            uint16_t rport = udp.remotePort();
+            send_udp_beacon(rip, rport);
+            if (rport != DISCOVERY_UDP_PORT) {
+              send_udp_beacon(rip, DISCOVERY_UDP_PORT);
+            }
+          }
+        }
+      }
+
+      // Periodic UDP broadcast beacon so PicoKVM `./wake` can pair or auto-rediscover DHCP IP
+      uint32_t beacon_interval = g_paired ? BEACON_INTERVAL_PAIRED_MS : BEACON_INTERVAL_UNPAIRED_MS;
+      if ((now - g_last_beacon_ms) >= beacon_interval) {
+        g_last_beacon_ms = now;
+        broadcast_udp_beacon();
       }
     }
-  }
-
-  // Periodic UDP broadcast beacon so PicoKVM `./wake pair` can discover ESP32 automatically
-  uint32_t beacon_interval = g_paired ? BEACON_INTERVAL_PAIRED_MS : BEACON_INTERVAL_UNPAIRED_MS;
-  if (WiFi.status() == WL_CONNECTED && (now - g_last_beacon_ms) >= beacon_interval) {
-    g_last_beacon_ms = now;
-    send_udp_beacon(IPAddress(255, 255, 255, 255), DISCOVERY_UDP_PORT);
-  }
-
-  // Auto-reconnect Wi-Fi if dropped
-  if (WiFi.status() != WL_CONNECTED && (now - g_last_wifi_retry_ms) >= 15000) {
-    g_last_wifi_retry_ms = now;
-    Serial.println("[WIFI] Reconnecting...");
-    WiFi.reconnect();
+  } else {
+    if (g_net_services_started) {
+      Serial.println("[WIFI] Connection lost; stopping UDP/mDNS until reconnected.");
+      udp.stop();
+      MDNS.end();
+      g_net_services_started = false;
+      g_last_local_ip = IPAddress(0, 0, 0, 0);
+    }
+    if (g_wifi_down_since_ms == 0) {
+      g_wifi_down_since_ms = now;
+      g_last_wifi_retry_ms = now;
+    }
+    if ((now - g_wifi_down_since_ms) >= WIFI_WATCHDOG_REBOOT_MS) {
+      Serial.println("[WIFI] Disconnected >3min; rebooting ESP32 to recover Wi-Fi PHY/driver.");
+      delay(100);
+      ESP.restart();
+    }
+    if ((now - g_last_wifi_retry_ms) >= WIFI_RETRY_INTERVAL_MS) {
+      g_last_wifi_retry_ms = now;
+      Serial.println("[WIFI] Full reconnect attempt (disconnect + factory MAC + WiFi.begin)...");
+      WiFi.disconnect(false, false);
+      delay(100);
+      WiFi.mode(WIFI_STA);
+      WiFi.setTxPower(WIFI_POWER_11dBm);
+      esp_wifi_set_mac(WIFI_IF_STA, g_factory_wifi_mac);
+      WiFi.setHostname("ns2-waker");
+      WiFi.setSleep(false);
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
   }
 
   delay(5);
