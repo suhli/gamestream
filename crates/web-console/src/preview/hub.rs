@@ -14,14 +14,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gamestream_server::{PreviewMediaPacket, ServerState};
 use media_core::{AnnexBParser, FrameType, VideoCodec, VideoConfig, VideoError, VideoPayload};
 use serde::Serialize;
 use tokio::sync::{mpsc, watch, Mutex};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::preview::fmp4::{
     build_opus_init_segment, build_opus_media_segment, VideoFmp4Muxer, AUDIO_TIMESCALE,
@@ -194,6 +194,7 @@ pub struct PreviewHub {
     max_queue_frames: usize,
     state: StdMutex<HubState>,
     standalone: StdMutex<Option<StandaloneCapture>>,
+    capture_exited: Arc<(StdMutex<bool>, Condvar)>,
     pkt_tx: mpsc::Sender<PreviewMediaPacket>,
     pkt_rx: Mutex<Option<mpsc::Receiver<PreviewMediaPacket>>>,
     total_dropped: AtomicU64,
@@ -232,6 +233,7 @@ impl PreviewHub {
                 audio_batch: Vec::with_capacity(4),
             }),
             standalone: StdMutex::new(None),
+            capture_exited: Arc::new((StdMutex::new(true), Condvar::new())),
             pkt_tx: pkt_tx.clone(),
             pkt_rx: Mutex::new(Some(pkt_rx)),
             total_dropped: AtomicU64::new(0),
@@ -340,24 +342,60 @@ impl PreviewHub {
 
     /// Remove a browser viewer and release standalone capture when the last viewer leaves.
     pub fn unsubscribe(&self, viewer_id: u64) {
-        let empty = {
-            let mut st = self.state.lock().unwrap();
-            st.viewers.remove(&viewer_id);
-            let remaining = st.viewers.len();
-            self.server_state
-                .preview_tap
-                .set_subscriber_count(remaining);
-            if remaining == 0 {
-                st.source_mode = "idle".to_string();
-                st.capture_state = "idle".to_string();
-                st.muxer = None;
-                st.audio_batch.clear();
-            }
-            remaining == 0
-        };
+        let empty = self.remove_viewer_slot(viewer_id);
         if empty {
-            self.stop_standalone_capture();
+            if let Some(cap) = self.take_standalone_for_stop() {
+                // Signal cancel immediately; join off the async executor thread so single-core
+                // Tokio never stalls if called from a Drop guard.
+                cap.cancel.store(true, Ordering::Release);
+                if let Some(t) = cap.thread {
+                    let _ = std::thread::Builder::new()
+                        .name("web-preview-reap".into())
+                        .spawn(move || {
+                            let _ = t.join();
+                        });
+                }
+                info!("scheduled standalone HDMI preview stop (drop fallback)");
+            }
         }
+    }
+
+    /// Async version of `unsubscribe` that joins the standalone capture thread on `spawn_blocking`
+    /// without stalling the single-core Tokio executor.
+    pub async fn unsubscribe_async(&self, viewer_id: u64) {
+        let empty = self.remove_viewer_slot(viewer_id);
+        if empty {
+            if let Some(mut cap) = self.take_standalone_for_stop() {
+                cap.cancel.store(true, Ordering::Release);
+                if let Some(t) = cap.thread.take() {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = t.join();
+                    })
+                    .await;
+                }
+                info!("stopped standalone HDMI preview producer (no remaining viewers)");
+            }
+        }
+    }
+
+    fn remove_viewer_slot(&self, viewer_id: u64) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.viewers.remove(&viewer_id);
+        let remaining = st.viewers.len();
+        self.server_state
+            .preview_tap
+            .set_subscriber_count(remaining);
+        if remaining == 0 {
+            st.source_mode = "idle".to_string();
+            st.capture_state = "idle".to_string();
+            st.muxer = None;
+            st.audio_batch.clear();
+        }
+        remaining == 0
+    }
+
+    fn take_standalone_for_stop(&self) -> Option<StandaloneCapture> {
+        self.standalone.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Reinitialize standalone preview capture or request IDR on active GameStream session.
@@ -485,18 +523,32 @@ impl PreviewHub {
                 }
             }
         }
+        // Also wait for any asynchronously-stopping standalone thread to finish closing /dev/video0
+        self.wait_capture_exited(Duration::from_secs(2));
+    }
+
+    fn wait_capture_exited(&self, timeout: Duration) {
+        let (lock, cv) = &*self.capture_exited;
+        if let Ok(guard) = lock.lock() {
+            if !*guard {
+                let _ = cv.wait_timeout_while(guard, timeout, |done| !*done);
+            }
+        }
     }
 
     fn start_standalone_capture(&self) -> Result<(), String> {
+        // Ensure any asynchronously-reaping previous standalone capture has released /dev/video0
+        self.wait_capture_exited(Duration::from_secs(2));
         let mut slot = self.standalone.lock().unwrap();
         if slot.is_some() {
             return Ok(());
         }
 
         // Prefer H.264 for standalone preview (maximum browser MSE hardware decode compatibility)
+        // and cap bitrate to 4 Mbps to keep TCP/Tailscale CPU low on single-core RV1106.
         let mut preview_cfg = self.server_state.config.clone();
         preview_cfg.video.codec = VideoCodec::H264;
-        preview_cfg.video.bitrate_kbps = preview_cfg.video.bitrate_kbps.min(8_000);
+        preview_cfg.video.bitrate_kbps = preview_cfg.video.bitrate_kbps.min(4_000);
 
         let cancel = Arc::new(AtomicBool::new(false));
         let mut video_src = self
@@ -519,9 +571,23 @@ impl PreviewHub {
 
         let tx = self.pkt_tx.clone();
         let cancel_bg = cancel.clone();
+        let exited_flag = self.capture_exited.clone();
+        if let Ok(mut g) = exited_flag.0.lock() {
+            *g = false;
+        }
         let thread = std::thread::Builder::new()
             .name("web-hdmi-preview".into())
             .spawn(move || {
+                struct ExitSignal(Arc<(StdMutex<bool>, Condvar)>);
+                impl Drop for ExitSignal {
+                    fn drop(&mut self) {
+                        if let Ok(mut g) = (self.0).0.lock() {
+                            *g = true;
+                            (self.0).1.notify_all();
+                        }
+                    }
+                }
+                let _exit_signal = ExitSignal(exited_flag);
                 if let Err(e) = video_src.configure(&vcfg) {
                     warn!(error = %e, "standalone HDMI preview video_source configure failed");
                     return;
@@ -598,7 +664,13 @@ impl PreviewHub {
             st.fps = Some(vcfg.fps);
             st.last_error = None;
         }
-        debug!("started standalone HDMI preview producer");
+        info!(
+            width = vcfg.width,
+            height = vcfg.height,
+            fps = vcfg.fps,
+            bitrate_kbps = vcfg.bitrate_kbps,
+            "started standalone HDMI preview producer"
+        );
         Ok(())
     }
 
@@ -606,7 +678,7 @@ impl PreviewHub {
         let cap = self.standalone.lock().ok().and_then(|mut g| g.take());
         if let Some(mut c) = cap {
             c.stop_sync();
-            debug!("stopped standalone HDMI preview producer");
+            info!("stopped standalone HDMI preview producer");
         }
     }
 

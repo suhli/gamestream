@@ -391,9 +391,11 @@ async fn web_console_end_to_end_auth_csrf_api_diagnostics_and_preview_ws() {
     .await;
     assert_eq!(cfg_bad.status, 400);
 
-    // Valid config update persists atomically
+    // Valid config update persists atomically AND hot-applies encrypt_video immediately
+    assert!(server.state.encrypt_video());
     cfg_json["config"]["web_console_port"] = serde_json::json!(8080);
     cfg_json["config"]["video_bitrate_kbps"] = serde_json::json!(18000);
+    cfg_json["config"]["encrypt_video"] = serde_json::json!(false);
     let save_body = serde_json::to_vec(&cfg_json["config"]).unwrap();
     let cfg_put = send_http(
         port,
@@ -408,9 +410,11 @@ async fn web_console_end_to_end_auth_csrf_api_diagnostics_and_preview_ws() {
     )
     .await;
     assert_eq!(cfg_put.status, 200);
+    assert!(!server.state.encrypt_video());
     let reloaded = ServerConfig::from_toml_file(&cfg_path).unwrap();
     assert_eq!(reloaded.video.bitrate_kbps, 18000);
     assert_eq!(reloaded.web_console.port, 8080);
+    assert!(!reloaded.video.encrypt_video);
 
     // 8. Live HDMI fMP4 WebSocket preview (receives status + fMP4 init/media frames, cleans up on close)
     let mut ws_stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
@@ -454,11 +458,12 @@ async fn web_console_end_to_end_auth_csrf_api_diagnostics_and_preview_ws() {
         "expected fMP4 ftyp/moof packets over preview WebSocket"
     );
 
-    // Close WebSocket and confirm viewer count returns to 0
+    // Close WebSocket and confirm viewer count returns to 0 and standalone capture goes idle
     drop(ws_stream);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let hdmi_st = web.context.preview.status().await;
     assert_eq!(hdmi_st.preview_viewers, 0);
+    assert_eq!(hdmi_st.source_mode, "idle");
 
     // 9. UPnP mappings must NEVER include web_console port
     let upnp_specs = gamestream_server::upnp::build_gamestream_mappings(&server.ports(), "test");

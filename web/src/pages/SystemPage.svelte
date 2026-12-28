@@ -14,6 +14,7 @@
   let cfgWritable = $state(false);
   let cidrsText = $state('');
   let savingCfg = $state(false);
+  let savedNeedRestart = $state(false);
 
   let confirmAction = $state<'restart_gamestream' | 'reinit_hdmi' | 'reboot_device' | null>(null);
   let actionBusy = $state(false);
@@ -69,6 +70,7 @@
       const res = await api.saveSystemConfig(next);
       cfg = res.config;
       cidrsText = res.config.web_console_allowed_cidrs.join(', ');
+      savedNeedRestart = res.restart_required;
       appStore.toast(res.message, 'success');
     } catch (e) {
       appStore.toast(e instanceof ApiError ? e.message : String(e), 'error');
@@ -330,11 +332,31 @@
           </label>
         </div>
 
-        <div>
+        {#if cfg.encrypt_video}
+          <div class="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-700 dark:text-amber-300">
+            ⚠️ 单核 RV1106 无硬件 AES-GCM 加速，开启视频加密在 1080p60 高码率下会打满 CPU 并导致掉帧/断连；局域网或 Tailscale（已有 WireGuard 隧道加密）强烈建议关闭此项（关闭保存后对下一次串流立即生效，无需重启）。
+          </div>
+        {/if}
+
+        <div class="flex flex-wrap items-center gap-3">
           <Button type="submit" variant="primary" size="sm" disabled={!cfgWritable} loading={savingCfg}>
             <Save class="h-3.5 w-3.5" />
             {appStore.t.system.saveConfig}
           </Button>
+          {#if savedNeedRestart}
+            <span class="text-[11px] text-[var(--fg-muted)]">
+              视频加密与唤醒按键已立即生效；如修改了端口或分辨率/编解码参数，请重启服务：
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onclick={() => (confirmAction = 'restart_gamestream')}
+            >
+              <RotateCw class="h-3.5 w-3.5" />
+              {appStore.t.system.restartGs}
+            </Button>
+          {/if}
         </div>
       </form>
     </Card>

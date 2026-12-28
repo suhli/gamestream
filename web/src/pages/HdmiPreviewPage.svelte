@@ -48,6 +48,7 @@
   let playerContainer = $state<HTMLDivElement | null>(null);
 
   let ws: WebSocket | null = null;
+  let disposed = false;
   let videoMs: MediaSource | null = null;
   let videoSb: SourceBuffer | null = null;
   let videoQueue: Uint8Array[] = [];
@@ -58,6 +59,7 @@
   let audioObjUrl: string | null = null;
   let statsTimer: number | null = null;
   let reconnectTimer: number | null = null;
+  let hiddenStopTimer: number | null = null;
   let frameCountWindow = 0;
   let byteCountWindow = 0;
   let reconnectAttempts = 0;
@@ -82,6 +84,8 @@
   }
 
   function cleanupMedia() {
+    active = false;
+    wsConnected = false;
     if (statsTimer !== null) {
       window.clearInterval(statsTimer);
       statsTimer = null;
@@ -90,33 +94,58 @@
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (hiddenStopTimer !== null) {
+      window.clearTimeout(hiddenStopTimer);
+      hiddenStopTimer = null;
+    }
     if (ws) {
-      if (ws.readyState === WebSocket.OPEN) {
+      const sock = ws;
+      ws = null;
+      sock.onopen = null;
+      sock.onclose = null;
+      sock.onerror = null;
+      sock.onmessage = null;
+      if (sock.readyState === WebSocket.OPEN) {
         try {
-          ws.send(JSON.stringify({ input_reset: true }));
+          sock.send(JSON.stringify({ input_reset: true, stop: true }));
         } catch {
           // ignore
         }
       }
-      ws.onclose = null;
-      ws.onerror = null;
-      ws.onmessage = null;
-      ws.close();
-      ws = null;
+      try {
+        sock.close(1000, 'page_leave');
+      } catch {
+        // ignore
+      }
     }
-    wsConnected = false;
     videoQueue = [];
     audioQueue = [];
+    if (videoMs && videoMs.readyState === 'open') {
+      try {
+        videoMs.endOfStream();
+      } catch {
+        // ignore
+      }
+    }
+    if (audioMs && audioMs.readyState === 'open') {
+      try {
+        audioMs.endOfStream();
+      } catch {
+        // ignore
+      }
+    }
     videoSb = null;
     audioSb = null;
     videoMs = null;
     audioMs = null;
     if (videoEl) {
+      videoEl.muted = true;
       videoEl.pause();
       videoEl.removeAttribute('src');
       videoEl.load();
     }
     if (audioEl) {
+      audioEl.muted = true;
       audioEl.pause();
       audioEl.removeAttribute('src');
       audioEl.load();
@@ -132,16 +161,18 @@
   }
 
   function stopPreview() {
-    active = false;
     paused = false;
     playerState = 'idle';
     errorText = null;
     noticeText = null;
     cleanupMedia();
-    void refreshStatus();
+    if (!disposed) {
+      void refreshStatus();
+    }
   }
 
   function startPreview() {
+    if (disposed) return;
     cleanupMedia();
     active = true;
     paused = false;
@@ -152,6 +183,7 @@
     connectWs();
 
     statsTimer = window.setInterval(() => {
+      if (disposed || !active) return;
       previewFps = frameCountWindow;
       previewBitrateKbps = (byteCountWindow * 8) / 1000;
       frameCountWindow = 0;
@@ -170,7 +202,7 @@
   }
 
   function connectWs() {
-    if (!active) return;
+    if (disposed || !active) return;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/v1/hdmi/preview/ws?audio=${audioEnabled ? '1' : '0'}`;
     const socket = new WebSocket(url);
@@ -178,6 +210,15 @@
     ws = socket;
 
     socket.onopen = () => {
+      if (disposed || !active || ws !== socket) {
+        try {
+          socket.send(JSON.stringify({ stop: true }));
+          socket.close(1000, 'stale');
+        } catch {
+          // ignore
+        }
+        return;
+      }
       reconnectAttempts = 0;
       wsConnected = true;
       playerState = 'playing';
@@ -185,6 +226,7 @@
     };
 
     socket.onmessage = (ev) => {
+      if (disposed || !active || ws !== socket) return;
       if (typeof ev.data === 'string') {
         try {
           const msg = JSON.parse(ev.data) as { type?: string; message?: string; hdmi?: HdmiStatusSnapshot };
@@ -201,13 +243,15 @@
     };
 
     socket.onerror = () => {
+      if (ws !== socket) return;
       wsConnected = false;
       errorText = 'WebSocket preview connection error';
     };
 
     socket.onclose = () => {
+      if (ws !== socket) return;
       wsConnected = false;
-      if (!active) return;
+      if (disposed || !active) return;
       if (reconnectAttempts < 5) {
         reconnectAttempts++;
         playerState = 'connecting';
@@ -272,7 +316,7 @@
     videoMs.addEventListener(
       'sourceopen',
       () => {
-        if (!videoMs || videoMs.readyState !== 'open') return;
+        if (disposed || !active || !videoMs || videoMs.readyState !== 'open') return;
         try {
           videoSb = videoMs.addSourceBuffer(mime);
           videoSb.mode = 'segments';
@@ -329,7 +373,7 @@
     audioMs.addEventListener(
       'sourceopen',
       () => {
-        if (!audioMs || audioMs.readyState !== 'open') return;
+        if (disposed || !active || !audioMs || audioMs.readyState !== 'open') return;
         try {
           audioSb = audioMs.addSourceBuffer(mime);
           audioSb.addEventListener('updateend', flushAudioQueue);
@@ -417,12 +461,48 @@
     }
   }
 
+  function handlePageHide() {
+    if (active || ws) {
+      cleanupMedia();
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (document.hidden) {
+      if ((active || ws) && hiddenStopTimer === null) {
+        // Release hardware preview automatically if tab stays hidden / screen locked for >10s
+        hiddenStopTimer = window.setTimeout(() => {
+          hiddenStopTimer = null;
+          if (document.hidden && (active || ws)) {
+            stopPreview();
+          }
+        }, 10_000);
+      }
+    } else if (hiddenStopTimer !== null) {
+      window.clearTimeout(hiddenStopTimer);
+      hiddenStopTimer = null;
+    }
+  }
+
+  $effect(() => {
+    if (appStore.page !== 'hdmi' && (active || ws)) {
+      cleanupMedia();
+    }
+  });
+
   onMount(() => {
     void refreshStatus();
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
   });
 
   // Guaranteed resource cleanup when leaving HDMI Preview page!
   onDestroy(() => {
+    disposed = true;
+    window.removeEventListener('pagehide', handlePageHide);
+    window.removeEventListener('beforeunload', handlePageHide);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
     cleanupMedia();
   });
 </script>

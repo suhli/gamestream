@@ -20,6 +20,7 @@
   };
 
   let ActivePage = $state<Component | null>(null);
+  let activePageId = $state<PageId | null>(null);
   let pageLoading = $state(false);
   let pageError = $state<string | null>(null);
 
@@ -39,6 +40,7 @@
       .then((mod) => {
         if (!cancelled) {
           ActivePage = mod.default;
+          activePageId = current;
           pageLoading = false;
         }
       })
@@ -78,7 +80,9 @@
         <Skeleton className="h-28" />
       </div>
     {:else}
-      <ActivePage />
+      {#key activePageId}
+        <ActivePage />
+      {/key}
     {/if}
   </AppShell>
 {/if}

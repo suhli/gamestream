@@ -335,10 +335,23 @@ pub struct ServerState {
     pipeline_op_lock: Mutex<()>,
     next_pipeline_gen: AtomicU64,
     active_cancel: StdMutex<Option<Arc<AtomicBool>>>,
+    encrypt_video: AtomicBool,
     shutting_down: AtomicBool,
 }
 
 impl ServerState {
+    pub fn encrypt_video(&self) -> bool {
+        self.encrypt_video.load(Ordering::Acquire)
+    }
+
+    pub fn set_encrypt_video(&self, enabled: bool) {
+        self.encrypt_video.store(enabled, Ordering::Release);
+        info!(
+            encrypt_video = enabled,
+            "updated runtime video encryption policy (takes effect on next session)"
+        );
+    }
+
     /// Single source of truth for advertised H.265 and resolution/FPS capabilities across
     /// `/serverinfo` XML and RTSP `DESCRIBE`/`ANNOUNCE`.
     pub fn effective_rtsp_capabilities(&self) -> HostRtspCapabilities {
@@ -355,7 +368,7 @@ impl ServerState {
         let max_height = self.config.video.height.clamp(720, 1080);
         let max_fps = self.config.video.fps.clamp(30, 60);
 
-        let encryption_supported = if self.config.video.encrypt_video {
+        let encryption_supported = if self.encrypt_video() {
             gamestream_protocol::encryption_flags::ALL_SUPPORTED
         } else {
             gamestream_protocol::encryption_flags::CONTROL_V2
@@ -743,6 +756,7 @@ pub async fn start_server_with_upnp_options(
         pipeline_op_lock: Mutex::new(()),
         next_pipeline_gen: AtomicU64::new(0),
         active_cancel: StdMutex::new(None),
+        encrypt_video: AtomicBool::new(config.video.encrypt_video),
         shutting_down: AtomicBool::new(false),
     });
 

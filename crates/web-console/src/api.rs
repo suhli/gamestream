@@ -8,7 +8,7 @@ use gamestream_server::ServerState;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::assets;
 use crate::auth::{AuthError, AuthManager, SessionInfo, SESSION_COOKIE_NAME};
@@ -42,7 +42,7 @@ pub struct ConsoleContext {
 }
 
 /// Dispatch an HTTP request (REST API or static SPA asset).
-pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin>(
+pub async fn handle_http_request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     req: HttpRequest,
     ctx: Arc<ConsoleContext>,
@@ -1091,11 +1091,12 @@ async fn handle_system_config_save(req: &HttpRequest, ctx: &ConsoleContext) -> H
     match ctx.system.save_editable_config(&dto) {
         Ok(saved) => {
             let _ = ctx.esp32.set_wake_post_tap(&saved.wake_post_tap).await;
+            ctx.server_state.set_encrypt_video(saved.encrypt_video);
             HttpResponse::json_ok(&serde_json::json!({
                 "ok": true,
                 "config": saved,
                 "restart_required": true,
-                "message": "Configuration validated and saved atomically; restart GameStream service to apply network/pipeline changes",
+                "message": "Configuration saved atomically (video encryption & wake A-tap applied immediately; restart GameStream for port/pipeline changes)",
             }))
         }
         Err(e) => HttpResponse::error_json(400, "config_validation_failed", e),
@@ -1209,7 +1210,7 @@ async fn handle_sse_logs<S: AsyncWrite + Unpin>(
 // WebSocket HDMI fMP4 Live Preview stream
 // ============================================================================
 
-async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
+async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     req: HttpRequest,
     ctx: Arc<ConsoleContext>,
@@ -1236,21 +1237,25 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
         hub: Arc<PreviewHub>,
         input: Arc<WebInputController>,
         id: u64,
+        cleaned_up: bool,
     }
     impl Drop for PreviewGuard {
         fn drop(&mut self) {
-            self.input.release_for_viewer_sync(self.id);
-            self.hub.unsubscribe(self.id);
+            if !self.cleaned_up {
+                self.input.release_for_viewer_sync(self.id);
+                self.hub.unsubscribe(self.id);
+            }
         }
     }
-    let _guard = PreviewGuard {
+    let mut guard = PreviewGuard {
         hub: ctx.preview.clone(),
         input: ctx.input.clone(),
         id: viewer_id,
+        cleaned_up: false,
     };
 
     upgrade_websocket(&mut stream, &req).await?;
-    debug!(viewer_id, want_audio, "HDMI preview WebSocket connected");
+    info!(viewer_id, want_audio, "HDMI preview WebSocket connected");
 
     // Send initial metadata JSON text frame
     let init_status = ctx.preview.status().await;
@@ -1262,30 +1267,62 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
     ws_write_frame(&mut stream, 0x01, meta_json.as_bytes()).await?;
 
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let mut ping_ticker = tokio::time::interval(Duration::from_secs(15));
+    // Dedicated cancel-safe reader task: `ws_read_message` uses multiple `read_exact` calls,
+    // so polling it directly inside `tokio::select!` alongside 60fps `rx.recv()` would cancel
+    // partial reads and drop browser Close / input frames!
+    let (ws_in_tx, mut ws_in_rx) = tokio::sync::mpsc::channel::<WsMessage>(16);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match ws_read_message(&mut reader).await {
+                Ok(WsMessage::Close) => {
+                    let _ = ws_in_tx.send(WsMessage::Close).await;
+                    break;
+                }
+                Ok(msg) => {
+                    if ws_in_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    const WS_PING_INTERVAL: Duration = Duration::from_secs(5);
+    const WS_PONG_TIMEOUT: Duration = Duration::from_secs(12);
+    let mut last_client_activity = tokio::time::Instant::now();
+    let mut ping_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_PING_INTERVAL,
+        WS_PING_INTERVAL,
+    );
     ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            biased;
             _ = shutdown.changed() => {
                 let _ = ws_write_frame(&mut writer, 0x08, &[]).await;
                 break;
             }
-            _ = ping_ticker.tick() => {
-                if ws_write_frame(&mut writer, 0x09, b"hb").await.is_err() {
-                    break;
-                }
-            }
-            incoming = ws_read_message(&mut reader) => {
+            incoming = ws_in_rx.recv() => {
                 match incoming {
-                    Ok(WsMessage::Close) | Err(_) => break,
-                    Ok(WsMessage::Ping(p)) => {
+                    None | Some(WsMessage::Close) => {
+                        let _ = ws_write_frame(&mut writer, 0x08, &[]).await;
+                        break;
+                    }
+                    Some(WsMessage::Ping(p)) => {
+                        last_client_activity = tokio::time::Instant::now();
                         if ws_write_frame(&mut writer, 0x0A, &p).await.is_err() {
                             break;
                         }
                     }
-                    Ok(WsMessage::Text(txt)) => {
+                    Some(WsMessage::Text(txt)) => {
+                        last_client_activity = tokio::time::Instant::now();
                         if let Ok(cmd) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if cmd.get("stop").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                let _ = ws_write_frame(&mut writer, 0x08, &[]).await;
+                                break;
+                            }
                             if let Some(audio_on) = cmd.get("audio").and_then(|v| v.as_bool()) {
                                 ctx.preview.set_viewer_audio(viewer_id, audio_on);
                             }
@@ -1336,7 +1373,19 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                     }
-                    Ok(WsMessage::Pong(_) | WsMessage::Binary(_)) => {}
+                    Some(WsMessage::Pong(_) | WsMessage::Binary(_)) => {
+                        last_client_activity = tokio::time::Instant::now();
+                    }
+                }
+            }
+            _ = ping_ticker.tick() => {
+                if last_client_activity.elapsed() > WS_PONG_TIMEOUT {
+                    warn!(viewer_id, "HDMI preview WebSocket client heartbeat timed out; releasing preview");
+                    let _ = ws_write_frame(&mut writer, 0x08, &[]).await;
+                    break;
+                }
+                if ws_write_frame(&mut writer, 0x09, b"hb").await.is_err() {
+                    break;
                 }
             }
             maybe_frame = rx.recv() => {
@@ -1364,8 +1413,11 @@ async fn handle_hdmi_preview_ws<S: AsyncRead + AsyncWrite + Unpin>(
         }
     }
 
+    reader_task.abort();
+    guard.cleaned_up = true;
     ctx.input.release_for_viewer(viewer_id).await;
-    debug!(viewer_id, "HDMI preview WebSocket closed");
+    ctx.preview.unsubscribe_async(viewer_id).await;
+    info!(viewer_id, "HDMI preview WebSocket closed");
     Ok(())
 }
 
