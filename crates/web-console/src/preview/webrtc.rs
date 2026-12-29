@@ -22,7 +22,7 @@ use media_core::VideoCodec;
 use serde::Serialize;
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
-use str0m::format::Codec;
+use str0m::format::{Codec, FormatParams};
 use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::rtp::{Extension, ExtensionMap};
@@ -117,14 +117,28 @@ impl WebRtcPreviewManager {
         exts.set(5, Extension::PlayoutDelay);
 
         let now = Instant::now();
-        let mut rtc = RtcConfig::new()
+        let mut rtc_cfg = RtcConfig::new()
             .set_ice_lite(true)
             .set_extension_map(exts)
             .set_send_buffer_video(256)
             .clear_codecs()
-            .enable_h264(true)
-            .enable_opus(true, false)
-            .build(now);
+            .enable_h264(true);
+        // Advertise true stereo 48kHz Opus (`stereo=1;sprop-stereo=1`) so browsers don't downmix to mono voice mode.
+        rtc_cfg.codec_config().add_config(
+            Pt::new_with_value(111),
+            None,
+            Codec::Opus,
+            Frequency::FORTY_EIGHT_KHZ,
+            Some(2),
+            FormatParams {
+                min_p_time: Some(5),
+                stereo: Some(true),
+                sprop_stereo: Some(true),
+                use_inband_fec: Some(true),
+                ..Default::default()
+            },
+        );
+        let mut rtc = rtc_cfg.build(now);
 
         let mut candidate_strs = Vec::with_capacity(sockets.len());
         for (_, addr) in &sockets {

@@ -38,7 +38,8 @@ impl Default for AudioConfig {
             sample_rate: GAMESTREAM_AUDIO_SAMPLE_RATE,
             channels: GAMESTREAM_AUDIO_CHANNELS,
             frame_duration_ms: GAMESTREAM_AUDIO_FRAME_MS,
-            bitrate_bps: 192_000,
+            // 320 kbps CBR at 5ms CELT frames (200 bytes/frame) eliminates 5ms framing/quantization artifacts.
+            bitrate_bps: 320_000,
         }
     }
 }

@@ -191,6 +191,8 @@ fn default_port_80() -> u16 {
 struct Esp32Runtime {
     snapshot: Esp32StatusSnapshot,
     last_wake_trigger: Option<Instant>,
+    last_poll_at: Option<Instant>,
+    poll_in_flight: bool,
     wake_in_flight: bool,
     discovery_in_flight: bool,
 }
@@ -291,6 +293,8 @@ impl Esp32Manager {
             runtime: Mutex::new(Esp32Runtime {
                 snapshot: initial_snap,
                 last_wake_trigger: None,
+                last_poll_at: None,
+                poll_in_flight: false,
                 wake_in_flight: false,
                 discovery_in_flight: false,
             }),
@@ -375,10 +379,46 @@ impl Esp32Manager {
         rt.snapshot.clone()
     }
 
+    /// Trigger at most one non-blocking background `/status` probe when `min_interval` has elapsed.
+    ///
+    /// - Zero polling when no browser is viewing the console (only invoked by Overview/SSE handlers).
+    /// - Deduplicated across concurrent browser tabs via `poll_in_flight` + `last_poll_at`.
+    /// - Skips silently when no paired ESP32 (`waker.conf`) is configured.
+    pub async fn maybe_trigger_background_poll(self: &Arc<Self>, min_interval: Duration) {
+        let should_spawn = {
+            let mut rt = self.runtime.lock().await;
+            if rt.poll_in_flight
+                || rt.discovery_in_flight
+                || rt.wake_in_flight
+                || rt.last_poll_at.is_some_and(|t| t.elapsed() < min_interval)
+            {
+                false
+            } else if !rt.snapshot.paired && !self.conf_path.is_file() {
+                rt.last_poll_at = Some(Instant::now());
+                false
+            } else {
+                rt.poll_in_flight = true;
+                rt.last_poll_at = Some(Instant::now());
+                true
+            }
+        };
+
+        if should_spawn {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = mgr.poll_status().await;
+                let mut rt = mgr.runtime.lock().await;
+                rt.poll_in_flight = false;
+            });
+        }
+    }
+
     /// Actively probe the configured ESP32 `/status` endpoint (single bounded timeout, no infinite retry).
     pub async fn poll_status(&self) -> Esp32StatusSnapshot {
+        let now = Instant::now();
         let Some(conf) = load_waker_conf(&self.conf_path) else {
             let mut rt = self.runtime.lock().await;
+            rt.last_poll_at = Some(now);
             rt.snapshot.state = Esp32OnlineState::Unpaired;
             rt.snapshot.paired = false;
             rt.snapshot.stale = false;
@@ -390,10 +430,12 @@ impl Esp32Manager {
             Ok((200, body)) => {
                 if let Ok(parsed) = serde_json::from_str::<Esp32HttpStatus>(&body) {
                     let mut rt = self.runtime.lock().await;
+                    rt.last_poll_at = Some(Instant::now());
                     apply_http_status(&mut rt.snapshot, &conf, parsed);
                     return rt.snapshot.clone();
                 }
                 let mut rt = self.runtime.lock().await;
+                rt.last_poll_at = Some(Instant::now());
                 rt.snapshot.state = Esp32OnlineState::Offline;
                 rt.snapshot.stale = true;
                 rt.snapshot.last_error = Some("Invalid JSON from ESP32 /status".into());
@@ -401,6 +443,7 @@ impl Esp32Manager {
             }
             Ok((code, _)) => {
                 let mut rt = self.runtime.lock().await;
+                rt.last_poll_at = Some(Instant::now());
                 rt.snapshot.state = Esp32OnlineState::Offline;
                 rt.snapshot.stale = true;
                 rt.snapshot.last_error = Some(format!("ESP32 /status returned HTTP {code}"));
@@ -408,6 +451,7 @@ impl Esp32Manager {
             }
             Err(err) => {
                 let mut rt = self.runtime.lock().await;
+                rt.last_poll_at = Some(Instant::now());
                 rt.snapshot.state = Esp32OnlineState::Offline;
                 rt.snapshot.stale = true;
                 rt.snapshot.last_error = Some(err);

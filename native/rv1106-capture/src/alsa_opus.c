@@ -36,9 +36,19 @@
 #define GS_OPUS_BANDWIDTH_FULLBAND       1105
 #define GS_OPUS_SIGNAL_MUSIC             3002
 
-/* Low-latency ALSA capture chunk (128 frames = 512 bytes, exact multiple of RV1106 I2S 256B period) */
+/* Low-latency ALSA capture chunk (128 frames = 512 bytes, exact multiple of RV1106 I2S 256B period).
+ * 1024-frame ring buffer gives ~33ms XRUN headroom at 30.3kHz with zero added steady-state latency. */
 #define GS_ALSA_CAPTURE_PERIOD           128u
-#define GS_ALSA_CAPTURE_BUFFER           512u
+#define GS_ALSA_CAPTURE_BUFFER           1024u
+
+/* 12-tap Kaiser-windowed Sinc polyphase resampler (Q15 fixed-point, >65 dB image rejection). */
+#define GS_SINC_TAPS                     12
+#define GS_SINC_HALF                     6
+#define GS_SINC_HIST                     (GS_SINC_TAPS - 1) /* 11 stereo history frames */
+#define GS_SINC_PHASES                   128
+#define GS_SINC_Q                        15
+#define GS_SINC_SCALE                    (1 << GS_SINC_Q)
+#define GS_PI                            3.14159265358979323846
 
 typedef struct snd_pcm snd_pcm_t;
 typedef struct snd_pcm_hw_params snd_pcm_hw_params_t;
@@ -388,19 +398,56 @@ static int read_alsa_chunk(const gs_alsa_api_t *alsa, snd_pcm_t *pcm,
     return (got == frames) ? 0 : 1;
 }
 
-static inline int16_t clamp_i16(double v) {
-    if (v > 32767.0) return 32767;
-    if (v < -32768.0) return -32768;
-    return (int16_t)lrint(v);
+static inline int16_t clamp_i16_i32(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
 }
 
-/* 4-point Catmull-Rom cubic Hermite interpolation (far better HF response than linear). */
-static inline double catmull_rom(double y0, double y1, double y2, double y3, double t) {
-    double a0 = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-    double a1 =        y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-    double a2 = -0.5 * y0            + 0.5 * y2;
-    double a3 =                   y1;
-    return ((a0 * t + a1) * t + a2) * t + a3;
+static double bessel_i0(double x) {
+    double sum = 1.0;
+    double term = 1.0;
+    double half_x = 0.5 * x;
+    for (int k = 1; k <= 20; k++) {
+        term *= (half_x / (double)k) * (half_x / (double)k);
+        sum += term;
+        if (term < 1e-12 * sum) break;
+    }
+    return sum;
+}
+
+/* Precompute 128-phase x 12-tap Kaiser (beta=6.5) windowed-sinc Q15 table once at startup.
+ * Fits in 3 KiB (100% L1 cache resident) and eliminates Catmull-Rom HF rolloff & imaging noise. */
+static void build_kaiser_sinc_lut(int16_t lut[GS_SINC_PHASES][GS_SINC_TAPS], double cutoff) {
+    const double beta = 6.5;
+    const double inv_i0 = 1.0 / bessel_i0(beta);
+    const double half = (double)GS_SINC_HALF;
+    if (cutoff > 0.92) cutoff = 0.92;
+    if (cutoff < 0.25) cutoff = 0.25;
+
+    for (int p = 0; p < GS_SINC_PHASES; p++) {
+        double t = (double)p / (double)GS_SINC_PHASES;
+        double raw[GS_SINC_TAPS];
+        double sum = 0.0;
+        for (int k = 0; k < GS_SINC_TAPS; k++) {
+            double x = (double)(k - (GS_SINC_HALF - 1)) - t; /* in [-6, +6] */
+            double u = x / half;
+            double rad = 1.0 - u * u;
+            double w = (rad > 0.0) ? (bessel_i0(beta * sqrt(rad)) * inv_i0) : 0.0;
+            double s = (fabs(x) < 1e-9) ? 1.0 : (sin(GS_PI * cutoff * x) / (GS_PI * cutoff * x));
+            raw[k] = w * s;
+            sum += raw[k];
+        }
+        int32_t qsum = 0;
+        for (int k = 0; k < GS_SINC_TAPS; k++) {
+            int32_t q = (int32_t)lrint((raw[k] / sum) * (double)GS_SINC_SCALE);
+            lut[p][k] = (int16_t)q;
+            qsum += q;
+        }
+        /* Absorb integer rounding error into center tap so DC gain is exact (32768 / 32768). */
+        int center = (t < 0.5) ? (GS_SINC_HALF - 1) : GS_SINC_HALF;
+        lut[p][center] = (int16_t)((int32_t)lut[p][center] + (GS_SINC_SCALE - qsum));
+    }
 }
 
 int gs_run_audio_daemon(const char *audio_dev,
@@ -414,7 +461,7 @@ int gs_run_audio_daemon(const char *audio_dev,
     if (sample_rate == 0u) sample_rate = 48000u;
     if (channels == 0u) channels = 2u;
     if (frame_ms == 0u) frame_ms = 5u;
-    if (bitrate_bps < 16000u || bitrate_bps > 510000u) bitrate_bps = 192000u;
+    if (bitrate_bps < 16000u || bitrate_bps > 510000u) bitrate_bps = 320000u;
 
     uint32_t out_frame_samples = (sample_rate * frame_ms) / 1000u; /* 240 for 5ms @ 48kHz */
     if (out_frame_samples == 0u || out_frame_samples > 2880u || channels != 2u) {
@@ -446,7 +493,7 @@ int gs_run_audio_daemon(const char *audio_dev,
     (void)opus.encoder_ctl(enc, GS_OPUS_SET_BITRATE_REQ, (int32_t)bitrate_bps);
     (void)opus.encoder_ctl(enc, GS_OPUS_SET_VBR_REQ, (int32_t)0); /* CBR for uniform RS-FEC shards */
     (void)opus.encoder_ctl(enc, GS_OPUS_SET_BANDWIDTH_REQ, (int32_t)GS_OPUS_BANDWIDTH_FULLBAND);
-    (void)opus.encoder_ctl(enc, GS_OPUS_SET_COMPLEXITY_REQ, (int32_t)5);
+    (void)opus.encoder_ctl(enc, GS_OPUS_SET_COMPLEXITY_REQ, (int32_t)7);
     (void)opus.encoder_ctl(enc, GS_OPUS_SET_SIGNAL_REQ, (int32_t)GS_OPUS_SIGNAL_MUSIC);
 
     int sock_fd = connect_audio_socket(audio_sock_path, stop_fd, 3000);
@@ -469,11 +516,11 @@ int gs_run_audio_daemon(const char *audio_dev,
         return 1;
     }
 
-    /* Contiguous work buffer: [3 history stereo frames] + [GS_ALSA_CAPTURE_PERIOD new stereo frames]
-     * so 4-point Catmull-Rom interpolation across chunk boundaries is strictly branch-free. */
-    int16_t work_buf[(GS_ALSA_CAPTURE_PERIOD + 3u) * 2u];
+    /* Contiguous work buffer: [11 history stereo frames] + [GS_ALSA_CAPTURE_PERIOD new stereo frames]
+     * so 12-tap Kaiser windowed-sinc interpolation across chunk boundaries is strictly branch-free. */
+    int16_t work_buf[(GS_ALSA_CAPTURE_PERIOD + (uint32_t)GS_SINC_HIST) * 2u];
     memset(work_buf, 0, sizeof(work_buf));
-    int16_t *in_buf = work_buf + 3u * 2u;
+    int16_t *in_buf = work_buf + (size_t)GS_SINC_HIST * 2u;
 
     int16_t out_buf[2880 * 2];
     size_t out_fill = 0;
@@ -484,7 +531,7 @@ int gs_run_audio_daemon(const char *audio_dev,
     /* Because TC358743 is I2S clock master, its actual LRCK frequency can differ from the nominal
      * 48kHz ALSA parameter (e.g. ~30.3kHz or 44.1kHz depending on HDMI source/NCO clock).
      * Measure the true wall-clock hardware sample rate over a ~200ms calibration window, then
-     * resample to exact 48kHz with 4-point Catmull-Rom cubic interpolation and ultra-gentle PLL. */
+     * resample to exact 48kHz with 12-tap Kaiser windowed-sinc Q15 LUT and ultra-gentle PLL. */
     double est_hw_rate = (double)sample_rate;
 
     /* Discard 2 initial warm-up chunks so DMA buffer priming doesn't skew rate measurement */
@@ -516,13 +563,21 @@ int gs_run_audio_daemon(const char *audio_dev,
             }
         }
     }
-    /* Seed 3-frame cubic history from tail of last calibration chunk */
-    memcpy(work_buf, in_buf + (GS_ALSA_CAPTURE_PERIOD - 3u) * 2u, 3u * 2u * sizeof(int16_t));
-    double phase = 1.0; /* Indexes into work_buf[1 .. GS_ALSA_CAPTURE_PERIOD] */
+
+    int16_t sinc_lut[GS_SINC_PHASES][GS_SINC_TAPS];
+    double init_step = est_hw_rate / (double)sample_rate;
+    double lut_cutoff = (init_step > 1.0) ? (0.90 / init_step) : 0.90;
+    build_kaiser_sinc_lut(sinc_lut, lut_cutoff);
+
+    /* Seed 11-frame sinc history from tail of last calibration chunk */
+    memcpy(work_buf,
+           in_buf + (GS_ALSA_CAPTURE_PERIOD - (uint32_t)GS_SINC_HIST) * 2u,
+           (size_t)GS_SINC_HIST * 2u * sizeof(int16_t));
+    double phase = (double)(GS_SINC_HALF - 1); /* 5.0: reads work_buf[0..11] */
 
     bool resample_needed = fabs(est_hw_rate - (double)sample_rate) > 150.0;
     fprintf(stderr,
-            "stream-capture(audio): calibrated hw rate=%.1f Hz -> target=%u Hz bitrate=%u bps (cubic_resample=%s)\n",
+            "stream-capture(audio): calibrated hw rate=%.1f Hz -> target=%u Hz bitrate=%u bps (kaiser12_sinc=%s)\n",
             est_hw_rate, sample_rate, bitrate_bps, resample_needed ? "on" : "off");
 
     uint64_t win_start_us = gs_monotonic_us();
@@ -548,6 +603,8 @@ int gs_run_audio_daemon(const char *audio_dev,
                     est_hw_rate = measured;
                     pll_origin_us = now_us;
                     total_out_frames = 0;
+                    double new_step = est_hw_rate / (double)sample_rate;
+                    build_kaiser_sinc_lut(sinc_lut, (new_step > 1.0) ? (0.90 / new_step) : 0.90);
                 } else {
                     est_hw_rate = 0.95 * est_hw_rate + 0.05 * measured;
                 }
@@ -588,27 +645,26 @@ int gs_run_audio_daemon(const char *audio_dev,
                     }
                 }
             }
-            phase = 1.0;
+            phase = (double)(GS_SINC_HALF - 1);
         } else {
-            const double limit = (double)(n + 1);
+            const double limit = (double)(n + (GS_SINC_HALF - 1));
             while (phase < limit) {
-                int idx = (int)phase; /* Strictly in [1, n], so idx-1..idx+2 in [0, n+2] */
-                double t = phase - (double)idx;
-                double l = catmull_rom(
-                    (double)work_buf[(idx - 1) * 2],
-                    (double)work_buf[idx * 2],
-                    (double)work_buf[(idx + 1) * 2],
-                    (double)work_buf[(idx + 2) * 2],
-                    t);
-                double r = catmull_rom(
-                    (double)work_buf[(idx - 1) * 2 + 1],
-                    (double)work_buf[idx * 2 + 1],
-                    (double)work_buf[(idx + 1) * 2 + 1],
-                    (double)work_buf[(idx + 2) * 2 + 1],
-                    t);
+                int idx = (int)phase; /* Strictly in [5, 132], so idx-5..idx+6 in [0, 138] */
+                int p = (int)((phase - (double)idx) * (double)GS_SINC_PHASES);
+                if (p < 0) p = 0;
+                if (p >= GS_SINC_PHASES) p = GS_SINC_PHASES - 1;
+                const int16_t *h = sinc_lut[p];
+                const int16_t *s = work_buf + (idx - (GS_SINC_HALF - 1)) * 2;
+                int32_t acc_l = GS_SINC_SCALE / 2;
+                int32_t acc_r = GS_SINC_SCALE / 2;
+                for (int k = 0; k < GS_SINC_TAPS; k++) {
+                    int32_t c = h[k];
+                    acc_l += c * (int32_t)s[k * 2];
+                    acc_r += c * (int32_t)s[k * 2 + 1];
+                }
 
-                out_buf[out_fill * 2u]      = clamp_i16(l);
-                out_buf[out_fill * 2u + 1u] = clamp_i16(r);
+                out_buf[out_fill * 2u]      = clamp_i16_i32(acc_l >> GS_SINC_Q);
+                out_buf[out_fill * 2u + 1u] = clamp_i16_i32(acc_r >> GS_SINC_Q);
                 out_fill++;
                 total_out_frames++;
 
@@ -627,8 +683,8 @@ int gs_run_audio_daemon(const char *audio_dev,
             }
             phase -= (double)n;
         }
-        /* Shift tail 3 frames into history slot for next chunk */
-        memmove(work_buf, work_buf + n * 2, 3u * 2u * sizeof(int16_t));
+        /* Shift tail 11 frames into history slot for next chunk */
+        memmove(work_buf, work_buf + n * 2, (size_t)GS_SINC_HIST * 2u * sizeof(int16_t));
     }
 
 cleanup:

@@ -469,6 +469,9 @@ async fn handle_overview(ctx: &ConsoleContext) -> HttpResponse {
     let paired_count = ctx.server_state.paired_clients.lock().await.list().len();
     let pending_pin = ctx.server_state.pin_broker.pending_request().await;
     let hdmi = ctx.preview.status().await;
+    ctx.esp32
+        .maybe_trigger_background_poll(Duration::from_secs(3))
+        .await;
     let esp32 = ctx.esp32.cached_status().await;
     let provider = ctx.network_provider.clone();
     let tailscale = tokio::task::spawn_blocking(move || provider.status())
@@ -1207,6 +1210,9 @@ async fn handle_sse_state<S: AsyncWrite + Unpin>(
                 let session = ctx.server_state.sessions.lock().await.active_details();
                 let pending_pin = ctx.server_state.pin_broker.pending_request().await;
                 let hdmi = ctx.preview.status().await;
+                ctx.esp32
+                    .maybe_trigger_background_poll(Duration::from_secs(15))
+                    .await;
                 let esp32 = ctx.esp32.cached_status().await;
                 let payload = serde_json::json!({
                     "metrics": sample,

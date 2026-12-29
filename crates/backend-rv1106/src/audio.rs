@@ -141,7 +141,7 @@ mod unix_impl {
                 .arg("--audio-sock")
                 .arg(&sock_path)
                 .arg("--audio-bitrate")
-                .arg(config.bitrate_bps.clamp(32_000, 256_000).to_string())
+                .arg(config.bitrate_bps.clamp(32_000, 384_000).to_string())
                 .arg("--audio-frame-ms")
                 .arg(config.frame_duration_ms.clamp(5, 20).to_string())
                 .stdin(Stdio::null())
